@@ -4261,10 +4261,14 @@ export class Game {
       this.setOrder(o, { kind: 'idle' });
       return;
     }
-    const reach = this.radiusOf(site) + 15;
+    // Reach past the footprint's corners (bounding circle), where the nearest free cells can sit.
+    const g = site.template.geometry;
+    const reach = (g.box ? Math.sqrt(g.major * g.major + g.minor * g.minor) : g.major) + 15;
     if (dist2(o.x, o.y, site.x, site.y) > reach * reach) {
-      this.moveToward(o, site.x, site.y, reach - 5);
-      return;
+      // Standing on the adjusted goal (the nearest free spot) is as close as it gets: build from there.
+      const arrived = this.moveToward(o, site.x, site.y, reach - 5);
+      const spot = o.pathGoal?.x === site.x && o.pathGoal.y === site.y ? o.goalPos : undefined;
+      if (!arrived || !spot || dist2(o.x, o.y, spot.x, spot.y) > 10 * 10) return;
     }
     o.path = [];
     this.turnToward(o, datan2(site.y - o.y, site.x - o.x));
@@ -5535,7 +5539,11 @@ export class Game {
    */
   private driveGround(o: GameObject, loco: LocomotorTemplate, x: number, y: number, tolerance: number, chasing: boolean, detour = false): boolean {
     const dest = o.goalPos && o.pathGoal && o.pathGoal.x === x && o.pathGoal.y === y ? o.goalPos : { x, y };
-    if (dist2(o.x, o.y, x, y) <= tolerance * tolerance || dist2(o.x, o.y, dest.x, dest.y) <= tolerance * tolerance) {
+    // Near a stand-in point (adjusted goal, path end) only counts as arrived when it keeps us within
+    // `tolerance` of (x, y); otherwise stopping `tolerance` short of a point already off the goal
+    // strands e.g. a dozer outside its construction reach.
+    const slack = (p: Point): number => Math.max(1, tolerance - Math.sqrt(dist2(p.x, p.y, x, y)));
+    if (dist2(o.x, o.y, x, y) <= tolerance * tolerance || dist2(o.x, o.y, dest.x, dest.y) <= slack(dest) ** 2) {
       o.path = [];
       o.speed = 0;
       return true;
@@ -5568,7 +5576,7 @@ export class Game {
       }
     }
     const final = o.path[o.path.length - 1]!;
-    if (dist2(o.x, o.y, final.x, final.y) <= Math.max(tolerance, 1) ** 2) {
+    if (dist2(o.x, o.y, final.x, final.y) <= slack(final) ** 2) {
       // Arrived at the end of the path (the goal, or as close as it could get).
       o.path = [];
       o.speed = 0;
