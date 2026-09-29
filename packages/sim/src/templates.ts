@@ -105,6 +105,12 @@ export interface LocomotorTemplate {
   /** Radians per second. */
   turnRate: number;
   air: boolean;
+  /**
+   * A non-AIR locomotor held PreferredHeight above the ground (ZAxisBehavior
+   * SURFACE_RELATIVE_HEIGHT, e.g. the Spy Drone): Locomotor::handleBehaviorZ applies it whatever
+   * the Surfaces.
+   */
+  hovers: boolean;
   preferredHeight: number;
   /** Aircraft motion (Locomotor.cpp), per second: MinSpeed, Acceleration, Braking, Lift. */
   minSpeed: number;
@@ -1019,11 +1025,13 @@ export class TemplateStore {
     }
     const appearance = (loco.get('Appearance') ?? 'OTHER').trim().toUpperCase();
     const speed = loco.num('Speed');
+    const air = /\bAIR\b/i.test(loco.get('Surfaces') ?? '');
     return {
       name,
       speed,
       turnRate: (loco.num('TurnRate', 180) * Math.PI) / 180,
-      air: /\bAIR\b/i.test(loco.get('Surfaces') ?? ''),
+      air,
+      hovers: !air && loco.num('PreferredHeight', 0) > 0 && (loco.get('ZAxisBehavior') ?? '').trim().toUpperCase() === 'SURFACE_RELATIVE_HEIGHT',
       preferredHeight: loco.num('PreferredHeight', 0),
       // Locomotor::validate forces WINGS to keep moving.
       minSpeed: Math.max(loco.num('MinSpeed', 0), appearance === 'WINGS' ? 0.3 : 0),

@@ -1181,7 +1181,8 @@ export class Game {
   private groundZ(obj: GameObject): number {
     const ground = terrainHeight(this.map, obj.x, obj.y);
     const loco = this.locomotorOf(obj);
-    return loco?.air ? ground + (loco.preferredHeight || AIR_DEFAULT_HEIGHT) : ground;
+    if (loco?.air) return ground + (loco.preferredHeight || AIR_DEFAULT_HEIGHT);
+    return loco?.hovers ? ground + loco.preferredHeight : ground;
   }
 
   // ---------------------------------------------------------------------------------------
@@ -8391,7 +8392,7 @@ export class Game {
    */
   private isAirborneTarget(o: GameObject): boolean {
     let loco = this.locomotorOf(o);
-    if (!loco?.air) return false;
+    if (!loco?.air && !loco?.hovers) return false;
     const phase = o.jet?.phase;
     if (phase && GROUND_JET_PHASES.has(phase) && o.template.taxiLocomotor) loco = o.template.taxiLocomotor;
     return o.z - terrainHeight(this.map, o.x, o.y) > loco.airborneTargetingHeight;
