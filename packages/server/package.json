@@ -1,0 +1,5 @@
+{
+  "name": "@gw/server",
+  "private": true,
+  "type": "module"
+}

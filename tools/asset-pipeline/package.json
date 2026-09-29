@@ -1,0 +1,5 @@
+{
+  "name": "@gw/asset-pipeline",
+  "private": true,
+  "type": "module"
+}

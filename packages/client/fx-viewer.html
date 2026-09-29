@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FX Viewer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #1d2026;
+        font: 13px system-ui, sans-serif;
+        color: #ddd;
+      }
+      #view {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      #panel {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        background: rgba(0, 0, 0, 0.55);
+        padding: 6px 8px;
+        border-radius: 4px;
+        max-width: calc(100% - 32px);
+      }
+      #panel input[type='text'] {
+        width: 260px;
+      }
+      #status {
+        position: absolute;
+        bottom: 8px;
+        left: 8px;
+        white-space: pre;
+        background: rgba(0, 0, 0, 0.55);
+        padding: 4px 8px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="panel">
+      <input id="fx" type="text" list="fxlists" placeholder="FXList (e.g. WeaponFX_GenericTankShellDetonation)" />
+      <datalist id="fxlists"></datalist>
+      <button id="play">Play FXList</button>
+      <label><input id="loop" type="checkbox" /> Loop</label>
+      <input id="ps" type="text" list="systems" placeholder="ParticleSystem (continuous)" />
+      <datalist id="systems"></datalist>
+      <button id="toggle">Start</button>
+      <label><input id="orbit" type="checkbox" /> Move emitter</label>
+      <button id="clear">Clear</button>
+    </div>
+    <div id="status"></div>
+    <script type="module" src="/src/fx-viewer.ts"></script>
+  </body>
+</html>

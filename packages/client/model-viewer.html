@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>W3D Model Viewer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #1d2026;
+        font: 13px system-ui, sans-serif;
+        color: #ddd;
+      }
+      #view {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      #panel {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        background: rgba(0, 0, 0, 0.55);
+        padding: 6px 8px;
+        border-radius: 4px;
+      }
+      #panel input {
+        width: 180px;
+      }
+      #status {
+        position: absolute;
+        bottom: 8px;
+        left: 8px;
+        white-space: pre;
+        background: rgba(0, 0, 0, 0.55);
+        padding: 4px 8px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="panel">
+      <input id="model" list="models" placeholder="Model (e.g. AVLeopard)" />
+      <datalist id="models"></datalist>
+      <button id="load">Load</button>
+      <button id="add">Add</button>
+      <input id="anim" placeholder="Anim (SKL.ANIM)" />
+      <button id="play">Play</button>
+      <input id="team" type="color" value="#3060ff" />
+    </div>
+    <div id="status"></div>
+    <script type="module" src="/src/model-viewer.ts"></script>
+  </body>
+</html>

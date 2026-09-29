@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Audio Viewer</title>
+    <link rel="icon" href="data:," />
+    <style>
+      body {
+        margin: 0;
+        padding: 12px 16px;
+        background: #1d2026;
+        font: 13px system-ui, sans-serif;
+        color: #ddd;
+      }
+      fieldset {
+        border: 1px solid #444;
+        border-radius: 4px;
+        margin: 0 0 10px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+      }
+      legend {
+        color: #9ab;
+      }
+      input[type='text'] {
+        width: 300px;
+      }
+      input[type='number'] {
+        width: 70px;
+      }
+      #status {
+        white-space: pre;
+        font-family: ui-monospace, monospace;
+        background: #111;
+        padding: 8px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <fieldset>
+      <legend>Audio</legend>
+      <button id="unlock">Unlock</button>
+      <label>Master <input id="vol-master" type="range" min="0" max="1" step="0.05" value="1" /></label>
+      <label>SFX <input id="vol-sfx" type="range" min="0" max="1" step="0.05" value="1" /></label>
+      <label>Voice <input id="vol-voice" type="range" min="0" max="1" step="0.05" value="1" /></label>
+      <label>Music <input id="vol-music" type="range" min="0" max="1" step="0.05" value="1" /></label>
+      <button id="stop-all">Stop All</button>
+    </fieldset>
+    <fieldset>
+      <legend>AudioEvent</legend>
+      <input id="event" type="text" list="events" placeholder="AudioEvent (e.g. CrusaderTankWeapon)" />
+      <datalist id="events"></datalist>
+      <label><input id="positional" type="checkbox" /> at</label>
+      <label>x <input id="px" type="number" value="200" /></label>
+      <label>y <input id="py" type="number" value="0" /></label>
+      <button id="play">Play</button>
+      <button id="stop-loops">Stop Handles</button>
+    </fieldset>
+    <fieldset>
+      <legend>DialogEvent</legend>
+      <input id="dialog" type="text" list="dialogs" placeholder="DialogEvent (e.g. EvaUSA_LowPower)" />
+      <datalist id="dialogs"></datalist>
+      <button id="speak">Speak</button>
+    </fieldset>
+    <fieldset>
+      <legend>EVA</legend>
+      <select id="eva"></select>
+      <button data-side="America">America</button>
+      <button data-side="China">China</button>
+      <button data-side="GLA">GLA</button>
+    </fieldset>
+    <fieldset>
+      <legend>Music</legend>
+      <select id="music-side">
+        <option value="">Any</option>
+        <option>America</option>
+        <option>China</option>
+        <option>GLA</option>
+      </select>
+      <button id="music-play">Play Music</button>
+      <button id="music-stop">Stop Music</button>
+    </fieldset>
+    <div id="status"></div>
+    <script type="module" src="/src/audio-viewer.ts"></script>
+  </body>
+</html>

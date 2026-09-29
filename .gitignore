@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.DS_Store
+# Game assets never enter the repo; they live in ~/Documents/generals-assets
+*.big

@@ -1,0 +1,5 @@
+{
+  "name": "@gw/deploy",
+  "private": true,
+  "type": "module"
+}

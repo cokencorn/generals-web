@@ -1,0 +1,38 @@
+{
+  "name": "generals-web",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "tools/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "assets:extract": "node tools/asset-pipeline/src/extract.ts",
+    "assets:scan": "node tools/asset-pipeline/src/scan.ts",
+    "assets:map": "node tools/asset-pipeline/src/build-map.ts",
+    "assets:ui": "node tools/asset-pipeline/src/build-ui.ts && node tools/asset-pipeline/src/build-controlbar.ts && node tools/asset-pipeline/src/build-bones.ts && node tools/asset-pipeline/src/build-cursors.ts",
+    "assets": "npm run assets:extract && npm run assets:map && npm run assets:scan && npm run assets:ui && npm run assets:audio && npm run assets:textures",
+    "dev:server": "node --watch packages/server/src/server.ts",
+    "dev:client": "npm run client:basis && vite --config packages/client/vite.config.ts --port 5174",
+    "build": "npm run client:basis && vite build --config packages/client/vite.config.ts",
+    "start": "node packages/server/src/server.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "assets:audio": "node tools/asset-pipeline/src/build-audio.ts",
+    "assets:textures": "node tools/asset-pipeline/src/build-textures.ts",
+    "client:basis": "node tools/deploy/copy-basis.ts",
+    "publish:cdn": "node tools/deploy/publish.ts"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1141.0",
+    "@types/node": "^24.0.0",
+    "@types/three": "^0.186.0",
+    "@types/ws": "^8.18.1",
+    "ktx2-encoder": "^0.6.0",
+    "typescript": "^5.9.0",
+    "vite": "^8.3.1"
+  },
+  "dependencies": {
+    "three": "^0.186.1",
+    "ws": "^8.22.0"
+  }
+}
