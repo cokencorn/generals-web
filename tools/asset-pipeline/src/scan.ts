@@ -10,6 +10,8 @@
  *   build/port-scope.json  – module classes, usage counts, C++ source files and line counts
  *
  * Usage: node tools/asset-pipeline/src/scan.ts
+ * Env: GW_ASSETS (default ~/Documents/generals-assets), GW_MAPS (comma-separated map slugs whose
+ *      objects seed the walk; default every map in build/maps)
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, basename, relative } from 'node:path';
@@ -17,10 +19,11 @@ import { homedir } from 'node:os';
 import { loadRules, modulesOf, values, type Definition } from './rules.ts';
 import type { IniEntry } from './ini.ts';
 
-const ASSETS = join(homedir(), 'Documents/generals-assets');
+const ASSETS = process.env.GW_ASSETS ?? join(homedir(), 'Documents/generals-assets');
 const SOURCE = join(homedir(), 'Documents/CnC_Generals_Zero_Hour-main/GeneralsMD/Code');
 const BUILD = join(ASSETS, 'build');
 const FACTIONS = ['FactionAmerica', 'FactionChina', 'FactionGLA'];
+const MAPS = process.env.GW_MAPS?.split(',').map((m) => m.trim()).filter(Boolean);
 
 /**
  * Definition types that are presentation-only. They are still collected (the client needs
@@ -53,7 +56,7 @@ function mapObjectSeeds(): Definition[] {
     return [];
   }
   const names = new Set<string>();
-  for (const slug of readdirSync(mapsDir)) {
+  for (const slug of MAPS ?? readdirSync(mapsDir)) {
     const mapJson = join(mapsDir, slug, 'map.json');
     if (existsSync(mapJson)) {
       for (const o of (JSON.parse(readFileSync(mapJson, 'utf8')) as { objects: Array<{ name: string }> }).objects) {

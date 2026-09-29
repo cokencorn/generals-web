@@ -14,16 +14,20 @@
  *
  * Needed subset (not the 2 GB VFS): pipeline output (rules, maps, UI, audio webm + rules, KTX2
  * textures), W3D files reachable from the MVP rules (mvp-assets.ts), DDS/TGA only for textures
- * without a KTX2 build, and music tracks named by MusicTrack definitions.
+ * without a KTX2 build, and the in-game music tracks (audio/music.ts playlists).
  *
  * Usage:
  *   node tools/deploy/publish.ts [--out DIR] [--no-music] [--legacy-textures]            (dry run)
  *   node tools/deploy/publish.ts --upload --bucket NAME --region REGION [--prefix P/]      (uploads)
+ *   node tools/deploy/publish.ts --plain --out DIR                                         (plain copy)
+ * --plain copies the same files to DIR/<logical path> instead (a GW_ASSETS folder the Node server
+ * serves as-is, e.g. the repo's assets/).
+ * GW_MAPS (comma-separated map slugs) limits build/maps to those maps; run scan.ts with the same value.
  * Credentials for --upload come from the default AWS provider chain (env, profile, SSO).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { extname, join, relative } from 'node:path';
+import { dirname, extname, join, relative } from 'node:path';
 import { brotliCompressSync, constants as zlib } from 'node:zlib';
 import { ASSETS, BUILD, VFS, collectMvpAssets } from '../asset-pipeline/src/mvp-assets.ts';
 
@@ -39,6 +43,7 @@ const REGION = option('--region');
 const PREFIX = (option('--prefix') ?? '').replace(/^\/+/, '');
 const MUSIC = !args.includes('--no-music');
 const LEGACY_TEXTURES = args.includes('--legacy-textures');
+const PLAIN = args.includes('--plain');
 
 const CONTENT_TYPES: Record<string, string> = {
   '.json': 'application/json',
@@ -56,6 +61,7 @@ const BROTLI = new Set(['.json', '.bin', '.w3d', '.wav', '.dds', '.tga']);
 /** Only keep the brotli copy when it saves at least this much. */
 const BROTLI_MIN_SAVING = 0.1;
 const IMMUTABLE = 'public, max-age=31536000, immutable';
+const MAPS = process.env.GW_MAPS?.split(',').map((m) => m.trim()).filter(Boolean);
 
 // --- Collect logical paths ------------------------------------------------------------------
 
@@ -82,13 +88,18 @@ const addTree = (dir: string, cat: string, filter: (name: string) => boolean = (
   }
 };
 
+const mvp = collectMvpAssets();
+
 add('build/mvp-rules.json', join(BUILD, 'mvp-rules.json'), 'rules');
-addTree(join(BUILD, 'maps'), 'maps');
+add('build/bones.json', join(BUILD, 'bones.json'), 'rules');
+for (const slug of MAPS ?? ['']) {
+  addTree(join(BUILD, 'maps', slug), 'maps');
+}
 addTree(join(BUILD, 'ui'), 'ui');
 addTree(join(BUILD, 'audio'), 'audio', (n) => n.endsWith('.json') || n.endsWith('.webm'));
-addTree(join(BUILD, 'tex'), 'textures', (n) => n.endsWith('.ktx2') || n === 'manifest.json');
+// build/tex may hold textures from a wider rules set; ship only the ones these rules reach.
+addTree(join(BUILD, 'tex'), 'textures', (n) => n === 'manifest.json' || (n.endsWith('.ktx2') && mvp.textures.has(n.slice(0, -5))));
 
-const mvp = collectMvpAssets();
 for (const path of mvp.w3d) {
   add(`vfs/${path}`, join(VFS, path), 'models');
 }
@@ -106,13 +117,35 @@ if (MUSIC) {
   const audioManifest = JSON.parse(readFileSync(join(BUILD, 'audio/manifest.json'), 'utf8')) as {
     folders: Record<string, Record<string, [string, string]>>;
   };
-  for (const track of Object.values(rules.MusicTrack ?? {})) {
+  // Only the side playlists audio/music.ts plays (Game_<SIDE>_NN).
+  for (const [name, track] of Object.entries(rules.MusicTrack ?? {})) {
+    if (!/^Game_(USA|CHI|GLA)_\d+$/i.test(name)) {
+      continue;
+    }
     const file = track.findLast((n) => n[0].toLowerCase() === 'filename')?.[1]?.toLowerCase();
     const path = file ? audioManifest.folders.tracks?.[file]?.[0] : undefined;
     if (path) {
       add(`vfs/data/audio/${path}`, join(VFS, 'data/audio', path), 'music');
     }
   }
+}
+
+// --- Plain copy -----------------------------------------------------------------------------
+
+if (PLAIN) {
+  if (!option('--out')) {
+    console.error('--plain needs --out DIR');
+    process.exit(1);
+  }
+  let total = 0;
+  for (const [logical, file] of sources) {
+    const target = join(OUT, logical);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(file, target);
+    total += statSync(file).size;
+  }
+  console.log(`\n${sources.size} files copied to ${OUT} (${(total / 1048576).toFixed(1)} MB)`);
+  process.exit(0);
 }
 
 // --- Write content-addressed files ------------------------------------------------------------

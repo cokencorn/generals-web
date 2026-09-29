@@ -1,5 +1,8 @@
 node_modules/
 dist/
 .DS_Store
-# Game assets never enter the repo; they live in ~/Documents/generals-assets
+# Game data never enters this repo. Full data: ~/Documents/generals-assets. Test asset set: the
+# private generals-cdn repo (GW_MAPS=tournament-desert node tools/deploy/publish.ts --plain --out <dir>)
+assets/
 *.big
+.idea/

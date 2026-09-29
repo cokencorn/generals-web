@@ -8,6 +8,7 @@
  *
  * Usage: node packages/server/src/server.ts [--port 8080] [--asset-base https://assets.example.com]
  * Env: GW_ASSETS (default ~/Documents/generals-assets), GW_MAP (default map for new rooms),
+ *      GW_MAPS (comma-separated map slugs offered in the lobby; default every converted map),
  *      GW_ASSET_BASE (where clients load /vfs + /build from; default '' = GW_ASSETS through this server).
  *        Either a bundle published by tools/deploy/publish.ts (has asset-manifest.json) or a plain
  *        mirror of the generals-assets folder: any static host, or another game server.
@@ -49,6 +50,7 @@ import {
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || Number(process.env.PORT) || 8080;
 const ASSETS = process.env.GW_ASSETS ?? join(homedir(), 'Documents/generals-assets');
 const DEFAULT_MAP = process.env.GW_MAP ?? 'tournament-desert';
+const MAP_FILTER = process.env.GW_MAPS?.split(',').map((m) => m.trim()).filter(Boolean);
 const CLIENT_DIST = join(import.meta.dirname, '../../client/dist');
 /** Asset base URL clients load /vfs and /build from (published bundle or plain mirror); '' = serve GW_ASSETS locally. */
 const ASSET_BASE = ((process.argv.includes('--asset-base') ? process.argv[process.argv.indexOf('--asset-base') + 1] : undefined) ?? process.env.GW_ASSET_BASE ?? '').replace(/\/+$/, '');
@@ -154,6 +156,7 @@ function listMaps(): MapInfo[] {
   if (!existsSync(MAPS_DIR)) return [];
   const out: MapInfo[] = [];
   for (const slug of readdirSync(MAPS_DIR).sort()) {
+    if (MAP_FILTER && !MAP_FILTER.includes(slug)) continue;
     const file = join(MAPS_DIR, slug, 'map.json');
     if (!existsSync(file) || !existsSync(join(MAPS_DIR, slug, 'tiles.bin'))) continue;
     const mtime = statSync(file).mtimeMs;
@@ -191,7 +194,7 @@ async function fetchRemoteMaps(): Promise<MapInfo[] | undefined> {
     const index = (await res.json()) as { maps: Array<{ slug: string; starts: number }> };
     return index.maps
       .map((m) => ({ slug: m.slug, name: mapTitle(m.slug), players: Math.min(MAX_PLAYERS, m.starts) }))
-      .filter((m) => m.players >= 2);
+      .filter((m) => m.players >= 2 && (!MAP_FILTER || MAP_FILTER.includes(m.slug)));
   } catch (err) {
     console.warn(`[maps] could not read the map list from ${ASSET_BASE}: ${String(err)}`);
     return undefined;
