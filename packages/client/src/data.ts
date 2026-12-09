@@ -1,16 +1,23 @@
 /**
  * Fetch helpers for game data. `/vfs/*` = extracted game files, `/build/*` = pipeline output.
  *
- * Logical paths may be served from a CDN: when the page's `/config.json` (served by the Node
- * server from GW_ASSET_BASE) or, in Vite dev, the `?assetBase=` URL parameter names an asset base, paths are
- * mapped through `<assetBase>/asset-manifest.json` (logical path → content-hashed file, written by
- * tools/deploy/publish.ts). Without one — Vite dev, or a manifest miss — they stay same-origin.
+ * Where the data comes from is set by an asset base: the page's `/config.json` (served from
+ * GW_ASSET_BASE by the Node server and the Vite dev server) or, in Vite dev only, the `?assetBase=`
+ * URL parameter. Three modes:
+ *   - no asset base:          same-origin `/vfs/...` and `/build/...`
+ *   - published CDN bundle:   `<assetBase>/asset-manifest.json` exists (tools/deploy/publish.ts) and maps
+ *                             logical paths to content-hashed files; a manifest miss stays same-origin
+ *   - plain mirror:           no manifest; `/vfs/x` → `<assetBase>/vfs/x` (any static host of the
+ *                             generals-assets folder, or another game server)
  */
 
 interface AssetConfig {
-  /** CDN base URL without trailing slash, or '' for same-origin. */
+  /** Asset base URL without trailing slash, or '' for same-origin. */
   assetBase: string;
-  /** Logical path without leading slash (e.g. 'vfs/art/w3d/avleopard.w3d') → file relative to assetBase. */
+  /**
+   * Published bundle: logical path without leading slash (e.g. 'vfs/art/w3d/avleopard.w3d') → file
+   * relative to assetBase. null with a non-empty assetBase means a plain mirror.
+   */
   files: Record<string, string> | null;
 }
 
@@ -41,13 +48,14 @@ async function loadConfig(): Promise<AssetConfig> {
   if (assetBase) {
     try {
       const res = await fetch(`${assetBase}/asset-manifest.json`, { cache: 'no-cache' });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      if (res.ok) {
+        files = ((await res.json()) as AssetManifestJson).files;
+      } else {
+        console.info(`[data] no asset manifest at ${assetBase} (HTTP ${res.status}): using it as a plain mirror`);
       }
-      files = ((await res.json()) as AssetManifestJson).files;
     } catch (err) {
-      console.warn(`[data] asset manifest at ${assetBase} unavailable, using same-origin assets: ${String(err)}`);
-      assetBase = '';
+      // Usually CORS or an unreachable host; every asset request will fail the same way, so say so once.
+      console.warn(`[data] asset base ${assetBase} unreachable (${String(err)}); check the URL and that it sends CORS headers`);
     }
   }
   resolvedConfig = { assetBase, files };
@@ -61,8 +69,11 @@ export function initAssets(): Promise<void> {
 }
 
 function resolveWith(cfg: AssetConfig | null, url: string): string {
-  if (!cfg?.files || !/^\/(vfs|build)\//.test(url)) {
+  if (!cfg?.assetBase || !/^\/(vfs|build)\//.test(url)) {
     return url;
+  }
+  if (!cfg.files) {
+    return `${cfg.assetBase}${url.toLowerCase()}`;
   }
   const file = cfg.files[url.slice(1).toLowerCase()];
   return file ? `${cfg.assetBase}/${file}` : url;

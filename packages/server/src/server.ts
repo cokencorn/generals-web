@@ -6,9 +6,13 @@
  * turn to the room, whose clients run the deterministic sim locally. Clients report state
  * hashes; a mismatch is a desync.
  *
- * Usage: node packages/server/src/server.ts [--port 8080] [--asset-base https://dxxxx.cloudfront.net]
+ * Usage: node packages/server/src/server.ts [--port 8080] [--asset-base https://assets.example.com]
  * Env: GW_ASSETS (default ~/Documents/generals-assets), GW_MAP (default map for new rooms),
- *      GW_ASSET_BASE (CDN base for /vfs + /build, published by tools/deploy/publish.ts; default '' = this server)
+ *      GW_ASSET_BASE (where clients load /vfs + /build from; default '' = GW_ASSETS through this server).
+ *        Either a bundle published by tools/deploy/publish.ts (has asset-manifest.json) or a plain
+ *        mirror of the generals-assets folder: any static host, or another game server.
+ *      GW_CORS (Access-Control-Allow-Origin for /vfs + /build, so other game servers can use this one
+ *        as their asset base; default '*', '' disables)
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -46,8 +50,9 @@ const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || Number(
 const ASSETS = process.env.GW_ASSETS ?? join(homedir(), 'Documents/generals-assets');
 const DEFAULT_MAP = process.env.GW_MAP ?? 'tournament-desert';
 const CLIENT_DIST = join(import.meta.dirname, '../../client/dist');
-/** CDN base URL the client resolves /vfs and /build through (its asset-manifest.json); '' = serve locally. */
-const ASSET_BASE = (process.argv.includes('--asset-base') ? process.argv[process.argv.indexOf('--asset-base') + 1] : undefined) ?? process.env.GW_ASSET_BASE ?? '';
+/** Asset base URL clients load /vfs and /build from (published bundle or plain mirror); '' = serve GW_ASSETS locally. */
+const ASSET_BASE = ((process.argv.includes('--asset-base') ? process.argv[process.argv.indexOf('--asset-base') + 1] : undefined) ?? process.env.GW_ASSET_BASE ?? '').replace(/\/+$/, '');
+const CORS = process.env.GW_CORS ?? '*';
 /** Dev-only: run the turn clock faster (e.g. GW_SPEED=4) to test long matches quickly. */
 const SPEED = Math.max(0.25, Number(process.env.GW_SPEED) || 1);
 
@@ -112,6 +117,8 @@ const http = createServer((req, res) => {
     return res.end(JSON.stringify({ assetBase: ASSET_BASE }));
   }
   const data = /^\/(vfs|build)\/(.+)$/.exec(url);
+  // Clients of another game server probe /asset-manifest.json here too; its 404 must be readable cross-origin.
+  if (CORS && (data || url === '/asset-manifest.json')) res.setHeader('Access-Control-Allow-Origin', CORS);
   if (data) {
     const root = join(ASSETS, data[1]!);
     const file = normalize(join(root, data[2]!.toLowerCase()));
@@ -166,7 +173,53 @@ function listMaps(): MapInfo[] {
   return out;
 }
 
-let maps = listMaps();
+/**
+ * Maps from the asset base's build/maps/index.json (written by build-map.ts), resolved through
+ * asset-manifest.json when the base is a published bundle. Failures keep the previous list.
+ */
+async function fetchRemoteMaps(): Promise<MapInfo[] | undefined> {
+  try {
+    let indexUrl = `${ASSET_BASE}/build/maps/index.json`;
+    const manifest = await fetch(`${ASSET_BASE}/asset-manifest.json`, { signal: AbortSignal.timeout(10_000) });
+    if (manifest.ok) {
+      const hashed = ((await manifest.json()) as { files: Record<string, string> }).files['build/maps/index.json'];
+      if (!hashed) throw new Error('build/maps/index.json is not in asset-manifest.json (re-run assets:map, then publish)');
+      indexUrl = `${ASSET_BASE}/${hashed}`;
+    }
+    const res = await fetch(indexUrl, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`${indexUrl}: HTTP ${res.status} (re-run assets:map to write it)`);
+    const index = (await res.json()) as { maps: Array<{ slug: string; starts: number }> };
+    return index.maps
+      .map((m) => ({ slug: m.slug, name: mapTitle(m.slug), players: Math.min(MAX_PLAYERS, m.starts) }))
+      .filter((m) => m.players >= 2);
+  } catch (err) {
+    console.warn(`[maps] could not read the map list from ${ASSET_BASE}: ${String(err)}`);
+    return undefined;
+  }
+}
+
+let maps = ASSET_BASE ? [] : listMaps();
+/** Earliest time the remote map list may be fetched again. */
+let nextRemoteRefresh = 0;
+
+/**
+ * Re-reads the map list: from disk when serving locally; from the asset base at most once a minute
+ * otherwise, retried after a few seconds when it failed (e.g. the asset host was still starting).
+ */
+async function refreshMaps(): Promise<void> {
+  if (!ASSET_BASE) {
+    maps = listMaps();
+    return;
+  }
+  if (Date.now() < nextRemoteRefresh) return;
+  nextRemoteRefresh = Date.now() + 60_000;
+  const remote = await fetchRemoteMaps();
+  if (remote) {
+    maps = remote;
+  } else {
+    nextRemoteRefresh = Date.now() + 5_000;
+  }
+}
 const mapBySlug = (slug: string): MapInfo | undefined => maps.find((m) => m.slug === slug);
 
 // ---------------------------------------------------------------------------------------
@@ -556,9 +609,10 @@ function onMessage(client: Client, msg: ClientMessage): void {
   switch (msg.t) {
     case 'hello':
       client.name = String(msg.name ?? '').trim().slice(0, 24) || 'Commander';
-      maps = listMaps();
-      send(client, { t: 'maps', maps });
-      send(client, { t: 'rooms', rooms: roomList() });
+      void refreshMaps().then(() => {
+        send(client, { t: 'maps', maps });
+        send(client, { t: 'rooms', rooms: roomList() });
+      });
       break;
     case 'create': {
       if (room) room.remove(client);
@@ -645,6 +699,9 @@ wss.on('connection', (socket) => {
   });
 });
 
-http.listen(PORT, () => {
-  console.log(`generals-web server on http://localhost:${PORT}  (assets: ${ASSETS}${ASSET_BASE ? `, CDN: ${ASSET_BASE}` : ''}, ${maps.length} maps)`);
+void refreshMaps().then(() => {
+  http.listen(PORT, () => {
+    const source = ASSET_BASE ? `asset base ${ASSET_BASE}` : `local ${ASSETS}`;
+    console.log(`generals-web server on http://localhost:${PORT}  (assets: ${source}, ${maps.length} maps)`);
+  });
 });

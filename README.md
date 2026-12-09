@@ -87,7 +87,29 @@ Useful commands:
 | `npm run build` | Production client build |
 | `npm start` | Run the server without file watching |
 
-Server environment variables: `PORT`, `GW_ASSETS`, `GW_MAP` (default map for new rooms), `GW_ASSET_BASE` (CDN base URL), `GW_SPEED`.
+Server environment variables: `PORT`, `GW_ASSETS`, `GW_MAP` (default map for new rooms), `GW_ASSET_BASE` and `GW_CORS` (see below), `GW_SPEED`.
+
+### Asset sources
+
+Game data can come from your own disk, another machine, or a CDN. You switch with one setting:
+
+| Where the assets are | How to run |
+|---|---|
+| **This machine** (default) | `npm start` serves `GW_ASSETS` (default `~/Documents/generals-assets`) itself. |
+| **Another machine or game server** | `GW_ASSET_BASE=http://192.168.1.20:8080 npm start`. Any game server can act as the asset host for others. |
+| **Any static host** (S3, nginx, R2, …) holding a copy of the `generals-assets` folder | `GW_ASSET_BASE=https://assets.example.com npm start` |
+| **CDN bundle** from `npm run publish:cdn` (content-hashed, brotli, immutable caching) | `GW_ASSET_BASE=https://dxxxx.cloudfront.net npm start` |
+
+The client detects which kind of host it is: if `asset-manifest.json` exists there, it uses the hashed bundle; otherwise it treats the host as a plain mirror of the folder. The same `GW_ASSET_BASE` works with `npm run dev:client`.
+
+Requirements for a remote asset host:
+
+- **CORS.** The host must send `Access-Control-Allow-Origin` for the game's origin. Game servers already do (`GW_CORS`, default `*`; set it to an origin to restrict it, or to an empty string to turn it off).
+- **A map index.** The lobby reads its map list from `build/maps/index.json`. `npm run assets:map` writes it, and `npm run assets:map-index` regenerates it for maps that are already built.
+- **Lowercase paths.** A static host must store files with the lowercase names the pipeline writes.
+
+> [!NOTE]
+> Hosted game data is for the invite-only test group. Never put a public, unauthenticated asset host online.
 
 ## Engine reference
 

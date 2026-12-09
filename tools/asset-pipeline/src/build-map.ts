@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { parseMap } from './map.ts';
+import { writeMapIndex } from './build-map-index.ts';
 import { decodeTga } from './tga.ts';
 import { loadRules } from './rules.ts';
 import { field } from './ini.ts';
@@ -223,3 +224,4 @@ writeFileSync(
   }),
 );
 console.log(`${slug}: ${map.width}×${map.height}, ${map.numBitmapTiles} tiles, ${objects.length} objects, ${bridges.length} bridges → ${outDir}`);
+writeMapIndex(join(ASSETS, 'build/maps'));

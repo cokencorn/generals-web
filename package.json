@@ -10,6 +10,7 @@
     "assets:extract": "node tools/asset-pipeline/src/extract.ts",
     "assets:scan": "node tools/asset-pipeline/src/scan.ts",
     "assets:map": "node tools/asset-pipeline/src/build-map.ts",
+    "assets:map-index": "node tools/asset-pipeline/src/build-map-index.ts",
     "assets:ui": "node tools/asset-pipeline/src/build-ui.ts && node tools/asset-pipeline/src/build-controlbar.ts && node tools/asset-pipeline/src/build-bones.ts && node tools/asset-pipeline/src/build-cursors.ts",
     "assets": "npm run assets:extract && npm run assets:map && npm run assets:scan && npm run assets:ui && npm run assets:audio && npm run assets:textures",
     "dev:server": "node --watch packages/server/src/server.ts",

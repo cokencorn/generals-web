@@ -51,6 +51,8 @@ export class Cursors {
         fetchJson<CursorsJson>('/build/ui/cursors.json'),
         new Promise<HTMLImageElement>((resolve, reject) => {
           const img = new Image();
+          // The sheet is read back with toDataURL, which throws on a tainted canvas when assets are cross-origin.
+          img.crossOrigin = 'anonymous';
           img.onload = () => resolve(img);
           img.onerror = reject;
           img.src = resolveAssetUrlSync('/build/ui/cursors.png');

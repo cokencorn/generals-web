@@ -17,6 +17,12 @@ function gameAssets(): Plugin {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const url = decodeURIComponent((req.url ?? '').split('?')[0] ?? '');
+        if (url === '/config.json') {
+          // Same contract as the Node server: GW_ASSET_BASE points the client at a CDN or another asset host.
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-cache');
+          return res.end(JSON.stringify({ assetBase: (process.env.GW_ASSET_BASE ?? '').replace(/\/+$/, '') }));
+        }
         const match = /^\/(vfs|build)\/(.+)$/.exec(url);
         if (!match) {
           return next();
