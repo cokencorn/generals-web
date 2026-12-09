@@ -25,7 +25,7 @@ The guiding rules:
 |---|---|
 | [`packages/sim`](packages/sim) | Deterministic lockstep game simulation (TypeScript), ported from the original `GameLogic`: objects, weapons, locomotors, pathfinding, special powers, upgrades, projectiles. |
 | [`packages/client`](packages/client) | [three.js](https://threejs.org/) client: W3D model and animation rendering, terrain, water, particle/FX systems, fog of war, HUD and control bar, audio, EVA. Also includes model, FX and audio viewers for development. |
-| [`packages/server`](packages/server) | Node.js server: serves the client and game data, runs the lobby and rooms, and acts as the lockstep relay. The server never simulates. It stamps player commands into turns, and clients compare state hashes to detect desyncs. |
+| [`packages/server`](packages/server) | Node.js server (plain WebSockets via [`ws`](https://github.com/websockets/ws)): serves the client and game data, runs the lobby, and relays matches. The server never simulates. It stamps player commands into turns, and clients compare state hashes to detect desyncs. Started matches run in game worker processes, one per CPU core (see [Scaling](#scaling-across-cpu-cores)). |
 | [`packages/protocol`](packages/protocol) | Binary wire protocol shared by client and server. |
 | [`tools/asset-pipeline`](tools/asset-pipeline) | Reads the game's `.big` archives and converts maps, INI rules, UI, textures (KTX2) and audio into web-ready formats. |
 | [`tools/deploy`](tools/deploy) | Builds a content-addressed asset set for CDN hosting. |
@@ -87,7 +87,24 @@ Useful commands:
 | `npm run build` | Production client build |
 | `npm start` | Run the server without file watching |
 
-Server environment variables: `PORT`, `GW_ASSETS`, `GW_MAP` (default map for new rooms), `GW_ASSET_BASE` and `GW_CORS` (see below), `GW_SPEED`.
+Server environment variables: `PORT`, `GW_ASSETS`, `GW_MAP` (default map for new rooms), `GW_MAPS` (maps offered in the lobby), `GW_ASSET_BASE` and `GW_CORS` (see below), `GW_WORKERS` (see below), `GW_SPEED`.
+
+### Scaling across CPU cores
+
+The server is one **lobby process** plus **game workers**:
+
+```
+browser ──/ws────▶ lobby process   HTTP, game data, game browser, rooms until they start
+        ──/ws/2──▶ game worker 2   started matches: turn clock, command relay, desync checks
+```
+
+- When the host starts a match, the lobby hands it to the **least loaded worker**. The `start` message tells each browser the worker's socket path (`/ws/<n>`). The browser connects there, sends `attach` with its seat token, and plays over that socket.
+- **Everything stays on one public port.** The lobby accepts the WebSocket upgrade and passes the raw connection to the worker, then is out of the data path. Caddy, nginx and the Vite dev proxy need no extra configuration.
+- **Reloading mid-match** reconnects straight to the worker and replays the match, as before.
+- **If a worker crashes**, the lobby restarts it and closes its matches. Those players land back in the lobby.
+- `GW_WORKERS` sets the number of workers: the default is CPU cores − 1, at most 8. `GW_WORKERS=0` runs matches inside the lobby process, as in earlier versions.
+
+On a 4-vCPU server that means 3 game workers, plus the lobby and the HTTPS proxy on the remaining core.
 
 ### Asset sources
 

@@ -14,38 +14,24 @@
  *        mirror of the generals-assets folder: any static host, or another game server.
  *      GW_CORS (Access-Control-Allow-Origin for /vfs + /build, so other game servers can use this one
  *        as their asset base; default '*', '' disables)
+ *      GW_WORKERS (game worker processes that run started matches, one per core; default CPU cores - 1,
+ *        at most 8; 0 runs matches in this process)
+ *
+ * This process serves HTTP, the game data and the lobby (rooms until they start). Started matches
+ * run in game workers (game-worker.ts); see "Game workers" below.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
-import { homedir } from 'node:os';
+import { availableParallelism, homedir } from 'node:os';
 import { brotliCompressSync, constants as zlib } from 'node:zlib';
-import { randomUUID } from 'node:crypto';
-import { WebSocketServer, type WebSocket } from 'ws';
-import {
-  Bin,
-  ByteReader,
-  DEFAULT_STARTING_MONEY,
-  FACTION_CHOICES,
-  FACTIONS,
-  MAX_PLAYERS,
-  PLAYER_COLORS,
-  STARTING_MONEY_CHOICES,
-  TURN_MS,
-  decodeCommand,
-  encodeCommand,
-  encodeHistoryFrame,
-  encodePingFrame,
-  encodeTurnFrame,
-  type ClientMessage,
-  type FactionChoice,
-  type MapInfo,
-  type PlayerSetup,
-  type RawCommand,
-  type RoomState,
-  type RoomSummary,
-  type ServerMessage,
-} from '@gw/protocol/index.ts';
+import { fork, type ChildProcess } from 'node:child_process';
+import type { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer } from 'ws';
+import { MAX_PLAYERS, TURN_MS, type ClientMessage, type MapInfo, type RoomSummary, type ServerMessage } from '@gw/protocol/index.ts';
+import { Room, acceptClient, isOpen, pingClients, send, type Client, type RoomHost } from './room.ts';
+import type { FromWorker, ToWorker } from './game-worker.ts';
 
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || Number(process.env.PORT) || 8080;
 const ASSETS = process.env.GW_ASSETS ?? join(homedir(), 'Documents/generals-assets');
@@ -226,54 +212,68 @@ async function refreshMaps(): Promise<void> {
 const mapBySlug = (slug: string): MapInfo | undefined => maps.find((m) => m.slug === slug);
 
 // ---------------------------------------------------------------------------------------
-// Clients, rooms and the lockstep relay
+// Game workers
 // ---------------------------------------------------------------------------------------
 
-interface Client {
-  socket: WebSocket;
-  name: string;
-  room: Room | undefined;
-  /** Round trip (ms) from the last ping. */
-  ping: number;
+/**
+ * Started matches run in forked game workers, one per extra CPU core, so relaying turns scales past
+ * one core. The browser's game socket (/ws/<n>) is upgraded here and its file descriptor handed to
+ * worker n, which then owns the connection. GW_WORKERS=0 runs matches in this process.
+ */
+interface Worker {
+  index: number;
+  child: ChildProcess;
+  /** Players in matches running there (for picking the least loaded worker). */
+  players: number;
+  rooms: Set<string>;
 }
 
-interface Seat {
-  client: Client | undefined;
-  name: string;
-  faction: FactionChoice;
-  color: number;
-  team: number;
-  ready: boolean;
-  loaded: boolean;
-  /** Reconnect secret handed out in `start`. */
-  token: string;
-  /** When the socket dropped mid-game (ms), for the reconnect grace period. */
-  awaySince: number | undefined;
-  /** Player slot in the running game (seats are compacted at start). */
-  gameSlot: number;
+const WORKER_COUNT = Math.max(0, Math.min(64, Number(process.env.GW_WORKERS ?? Math.min(8, availableParallelism() - 1)) || 0));
+const workers: Array<Worker | undefined> = [];
+/** Worker index of each handed-off room, and its player count. */
+const handedOff = new Map<string, { worker: number; players: number }>();
+
+function spawnWorker(index: number): void {
+  // --watch belongs to the lobby process (it restarts the whole tree).
+  const execArgv = process.execArgv.filter((a) => !a.startsWith('--watch'));
+  const child = fork(join(import.meta.dirname, 'game-worker.ts'), [], { execArgv, env: { ...process.env, GW_WORKER_INDEX: String(index) } });
+  const worker: Worker = { index, child, players: 0, rooms: new Set() };
+  workers[index] = worker;
+  child.on('message', (msg: FromWorker) => {
+    if (msg.t === 'closed') {
+      worker.rooms.delete(msg.id);
+      const entry = handedOff.get(msg.id);
+      if (entry) worker.players -= entry.players;
+      handedOff.delete(msg.id);
+      rooms.get(msg.id)?.close();
+    }
+  });
+  child.on('exit', (code, signal) => {
+    if (workers[index] !== worker) return;
+    workers[index] = undefined;
+    console.error(`game worker ${index} exited (${signal ?? code}); closing its ${worker.rooms.size} match(es) and restarting it`);
+    for (const id of worker.rooms) {
+      handedOff.delete(id);
+      rooms.get(id)?.close();
+    }
+    setTimeout(() => spawnWorker(index), 1000);
+  });
 }
 
-/** How long a disconnected player's seat is kept during a match. */
-const REJOIN_GRACE_MS = 60_000;
+/** Least loaded live worker, or undefined to run the match in this process. */
+function pickWorker(): Worker | undefined {
+  let best: Worker | undefined;
+  for (const w of workers) if (w?.child.connected && (!best || w.players < best.players)) best = w;
+  return best;
+}
+
+// ---------------------------------------------------------------------------------------
+// Lobby
+// ---------------------------------------------------------------------------------------
+
 const PING_MS = 2000;
-/** A command frame larger than this is rejected (a move with thousands of ids is still far below). */
-const MAX_COMMAND_BYTES = 16 * 1024;
-
 const clients = new Set<Client>();
 const rooms = new Map<string, Room>();
-const serverEpoch = Date.now();
-
-function isOpen(socket: WebSocket | undefined): socket is WebSocket {
-  return socket !== undefined && socket.readyState === socket.OPEN;
-}
-
-function send(client: Client | undefined, msg: ServerMessage): void {
-  if (client && isOpen(client.socket)) client.socket.send(JSON.stringify(msg));
-}
-
-function sendBinary(client: Client | undefined, bytes: Uint8Array): void {
-  if (client && isOpen(client.socket)) client.socket.send(bytes, { binary: true });
-}
 
 function roomList(): RoomSummary[] {
   return [...rooms.values()].map((r) => ({ id: r.id, name: r.name, map: r.map, players: r.occupied().length, max: r.max, started: r.started }));
@@ -285,324 +285,29 @@ function broadcastRooms(): void {
   for (const c of clients) if (!c.room && isOpen(c.socket)) c.socket.send(text);
 }
 
-class Room {
-  readonly id = randomUUID().slice(0, 8);
-  name: string;
-  map: string;
-  money = DEFAULT_STARTING_MONEY;
-  max: number;
-  seats: Array<Seat | undefined>;
-  host = 0;
-  started = false;
-  private turn = 0;
-  private pending: RawCommand[] = [];
-  private timer: NodeJS.Timeout | undefined;
-  private startInfo: { seed: number; players: PlayerSetup[] } | undefined;
-  /** Turns that carried commands, for replay on rejoin. */
-  private history: Array<{ n: number; cmds: RawCommand[] }> = [];
-  private readonly hashes = new Map<number, Map<number, number>>();
+const host: RoomHost = {
+  turnMs: TURN_MS / SPEED,
+  mapBySlug: (slug) => mapBySlug(slug),
+  roomsChanged: broadcastRooms,
+  closed(room) {
+    if (rooms.delete(room.id)) broadcastRooms();
+  },
+  handoff(room, match) {
+    const worker = pickWorker();
+    if (!worker) return undefined;
+    worker.child.send({ t: 'room', match } satisfies ToWorker);
+    worker.rooms.add(room.id);
+    worker.players += match.players.length;
+    handedOff.set(room.id, { worker: worker.index, players: match.players.length });
+    return `/ws/${worker.index}`;
+  },
+};
 
-  constructor(name: string, map: MapInfo) {
-    this.name = name;
-    this.map = map.slug;
-    this.max = map.players;
-    this.seats = new Array<Seat | undefined>(this.max).fill(undefined);
-  }
-
-  occupied(): Seat[] {
-    return this.seats.filter((s): s is Seat => s !== undefined);
-  }
-
-  slotOf(client: Client): number {
-    return this.seats.findIndex((s) => s?.client === client);
-  }
-
-  state(): RoomState {
-    return {
-      id: this.id,
-      name: this.name,
-      map: this.map,
-      max: this.max,
-      money: this.money,
-      host: this.host,
-      seats: this.seats.flatMap((s, slot) => (s ? [{ slot, name: s.name, faction: s.faction, color: s.color, team: s.team, ready: s.ready, ping: s.client?.ping ?? 0 }] : [])),
-    };
-  }
-
-  /** Every member gets the room (with their own seat index). */
-  broadcastState(): void {
-    const state = this.state();
-    this.seats.forEach((s, slot) => send(s?.client, { t: 'room', room: state, you: slot }));
-  }
-
-  broadcast(msg: ServerMessage): void {
-    const text = JSON.stringify(msg);
-    for (const s of this.seats) if (s?.client && isOpen(s.client.socket)) s.client.socket.send(text);
-  }
-
-  private broadcastBinary(bytes: Uint8Array): void {
-    for (const s of this.seats) if (s?.client && isOpen(s.client.socket)) s.client.socket.send(bytes, { binary: true });
-  }
-
-  /** A free colour for a new seat (colours are unique within a room). */
-  private freeColor(): number {
-    const used = new Set(this.occupied().map((s) => s.color));
-    return PLAYER_COLORS.findIndex((_, i) => !used.has(i));
-  }
-
-  add(client: Client): boolean {
-    const slot = this.seats.findIndex((s) => !s);
-    if (slot < 0 || this.started) return false;
-    this.seats[slot] = { client, name: client.name, faction: 'Random', color: this.freeColor(), team: 0, ready: false, loaded: false, token: '', awaySince: undefined, gameSlot: -1 };
-    client.room = this;
-    if (this.occupied().length === 1) this.host = slot;
-    return true;
-  }
-
-  /** A member leaves the lobby (the room closes with its last member). */
-  remove(client: Client): void {
-    const slot = this.slotOf(client);
-    client.room = undefined;
-    if (slot < 0) return;
-    this.seats[slot] = undefined;
-    if (this.occupied().length === 0) {
-      this.close();
-      return;
-    }
-    if (this.host === slot) this.host = this.seats.findIndex((s) => s !== undefined);
-    // Settings changed under everyone's feet: nobody stays ready.
-    for (const s of this.occupied()) s.ready = false;
-    this.broadcastState();
-  }
-
-  close(): void {
-    clearInterval(this.timer);
-    this.timer = undefined;
-    for (const s of this.occupied()) if (s.client) s.client.room = undefined;
-    rooms.delete(this.id);
-  }
-
-  updateSeat(client: Client, msg: Extract<ClientMessage, { t: 'seat' }>): void {
-    const seat = this.seats[this.slotOf(client)];
-    if (!seat || this.started) return;
-    if (msg.faction !== undefined && FACTION_CHOICES.includes(msg.faction)) seat.faction = msg.faction;
-    if (msg.color !== undefined && Number.isInteger(msg.color) && msg.color >= -1 && msg.color < PLAYER_COLORS.length) {
-      if (msg.color === -1 || !this.occupied().some((s) => s !== seat && s.color === msg.color)) seat.color = msg.color;
-    }
-    if (msg.team !== undefined && Number.isInteger(msg.team) && msg.team >= 0 && msg.team <= 4) seat.team = msg.team;
-    seat.ready = false;
-    this.broadcastState();
-  }
-
-  updateSettings(client: Client, msg: Extract<ClientMessage, { t: 'settings' }>): string | undefined {
-    if (this.slotOf(client) !== this.host || this.started) return 'Only the host can change the game settings.';
-    if (msg.map !== undefined) {
-      const info = mapBySlug(msg.map);
-      if (!info) return 'Unknown map.';
-      const members = this.occupied();
-      if (members.length > info.players) return `${info.name} is for up to ${info.players} players.`;
-      // Compact the seats into the new map's slot count, keeping everyone's order.
-      const hostSeat = this.seats[this.host];
-      this.map = info.slug;
-      this.max = info.players;
-      this.seats = [...members, ...new Array<Seat | undefined>(info.players - members.length).fill(undefined)];
-      this.host = this.seats.indexOf(hostSeat);
-    }
-    if (msg.money !== undefined && (STARTING_MONEY_CHOICES as readonly number[]).includes(msg.money)) this.money = msg.money;
-    for (const s of this.occupied()) s.ready = false;
-    this.broadcastState();
-    return undefined;
-  }
-
-  setReady(client: Client, ready: boolean): void {
-    const seat = this.seats[this.slotOf(client)];
-    if (!seat || this.started) return;
-    seat.ready = ready;
-    this.broadcastState();
-  }
-
-  /** Host start: everyone ready, at least two players; random picks are resolved here. */
-  start(client: Client): string | undefined {
-    if (this.started) return undefined;
-    if (this.slotOf(client) !== this.host) return 'Only the host can start the game.';
-    const members = this.occupied();
-    if (members.length < 2) return 'At least two players are needed.';
-    if (members.some((s) => !s.ready)) return 'Everyone has to be ready.';
-    if (members.every((s) => s.team !== 0 && s.team === members[0]!.team)) return 'Everyone is on the same team.';
-    this.started = true;
-    this.turn = 0;
-    this.pending = [];
-    this.history = [];
-    this.hashes.clear();
-    const seed = (Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0;
-    const usedColors = new Set(members.map((s) => s.color).filter((c) => c >= 0));
-    const freeColors = PLAYER_COLORS.map((_, i) => i).filter((i) => !usedColors.has(i));
-    // Start positions are dealt at random, as in the original's "random" start spots.
-    const starts = Array.from({ length: this.max }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
-    const players: PlayerSetup[] = members.map((s, gameSlot) => {
-      s.gameSlot = gameSlot;
-      s.loaded = false;
-      s.token = randomUUID();
-      if (s.color < 0) s.color = freeColors.shift() ?? gameSlot;
-      const faction = s.faction === 'Random' ? FACTIONS[Math.floor(Math.random() * FACTIONS.length)]! : s.faction;
-      return { slot: gameSlot, name: s.name, faction, color: PLAYER_COLORS[s.color]!, team: s.team, start: starts[gameSlot]!, money: this.money };
-    });
-    this.startInfo = { seed, players };
-    for (const s of members) send(s.client, { t: 'start', seed, map: this.map, players, you: s.gameSlot, token: s.token });
-    console.log(`[${this.id}] starting on ${this.map}: ${players.map((p) => `${p.name} (${p.faction})`).join(', ')} seed ${seed}`);
-    broadcastRooms();
-    return undefined;
-  }
-
-  loaded(client: Client): void {
-    const seat = this.seats[this.slotOf(client)];
-    if (!seat || !this.started) return;
-    seat.loaded = true;
-    if (!this.timer && this.occupied().every((s) => s.loaded || !s.client)) {
-      this.broadcast({ t: 'go' });
-      this.timer = setInterval(() => this.tick(), TURN_MS / SPEED);
-    }
-  }
-
-  command(client: Client, bytes: Uint8Array): void {
-    const seat = this.seats[this.slotOf(client)];
-    if (!seat || !this.timer || bytes.length > MAX_COMMAND_BYTES) return;
-    try {
-      // Validate before relaying: one malformed frame must not break everyone's decoder.
-      decodeCommand(new ByteReader(bytes));
-    } catch {
-      return;
-    }
-    this.pending.push({ slot: seat.gameSlot, bytes: bytes.slice() });
-  }
-
-  private tick(): void {
-    const cmds = this.pending;
-    this.pending = [];
-    if (cmds.length) this.history.push({ n: this.turn, cmds });
-    this.broadcastBinary(encodeTurnFrame(this.turn++, cmds));
-    // Forfeit players who stayed away past the grace period.
-    const now = Date.now();
-    for (const s of this.occupied()) {
-      if (s.awaySince !== undefined && now - s.awaySince > REJOIN_GRACE_MS) {
-        this.seats[this.seats.indexOf(s)] = undefined;
-        // Network::destroyPlayer: MSG_SELF_DESTRUCT(FALSE) for the player, inside the lockstep
-        // stream so every client applies it on the same frame.
-        this.pending.push({ slot: s.gameSlot, bytes: encodeCommand({ t: 'selfDestruct' }) });
-        this.broadcast({ t: 'left', slot: s.gameSlot });
-        console.log(`[${this.id}] player ${s.gameSlot} did not come back`);
-      }
-    }
-    if (this.occupied().every((s) => !s.client || !isOpen(s.client.socket))) this.close();
-  }
-
-  recordHash(client: Client, frame: number, hash: number): void {
-    const seat = this.seats[this.slotOf(client)];
-    if (!seat || !this.started) return;
-    let byFrame = this.hashes.get(frame);
-    if (!byFrame) {
-      byFrame = new Map();
-      this.hashes.set(frame, byFrame);
-    }
-    byFrame.set(seat.gameSlot, hash);
-    const live = this.occupied().filter((s) => s.client && isOpen(s.client.socket)).length;
-    if (byFrame.size >= live) {
-      const values = [...byFrame.values()];
-      if (values.some((v) => v !== values[0])) {
-        console.warn(`[${this.id}] DESYNC at frame ${frame}: ${JSON.stringify([...byFrame])}`);
-        this.broadcast({ t: 'desync', frame });
-      }
-      this.hashes.delete(frame);
-    }
-    // Drop stale entries (a player who reconnects never reports frames it replayed silently).
-    if (this.hashes.size > 200) for (const key of [...this.hashes.keys()].slice(0, this.hashes.size - 200)) this.hashes.delete(key);
-  }
-
-  /**
-   * QuitMenu "Exit Game": the player already sent their MSG_SELF_DESTRUCT(TRUE) through the
-   * turn stream; the seat is released without waiting for a reconnect.
-   */
-  quit(client: Client): void {
-    const slot = this.slotOf(client);
-    const seat = this.seats[slot];
-    if (!seat || !this.started) return;
-    this.seats[slot] = undefined;
-    client.room = undefined;
-    this.broadcast({ t: 'left', slot: seat.gameSlot });
-    console.log(`[${this.id}] player ${seat.gameSlot} quit`);
-    if (this.occupied().every((s) => !s.client || !isOpen(s.client.socket))) this.close();
-  }
-
-  /** A player's socket dropped. In a match the seat is held for the rejoin grace period. */
-  disconnected(client: Client): void {
-    const slot = this.slotOf(client);
-    const seat = this.seats[slot];
-    if (!seat) return;
-    if (!this.started) {
-      this.remove(client);
-      broadcastRooms();
-      return;
-    }
-    seat.client = undefined;
-    seat.awaySince = Date.now();
-    this.broadcast({ t: 'away', slot: seat.gameSlot, seconds: REJOIN_GRACE_MS / 1000 });
-    console.log(`[${this.id}] player ${seat.gameSlot} disconnected; holding seat for ${REJOIN_GRACE_MS / 1000}s`);
-  }
-
-  /** Reattach a reconnecting player and replay the match so far. */
-  rejoin(client: Client, token: string): boolean {
-    const seat = this.occupied().find((s) => s.token === token);
-    if (!this.started || !seat || !this.startInfo) return false;
-    const previous = seat.client;
-    seat.client = client;
-    seat.awaySince = undefined;
-    client.room = this;
-    if (previous && previous !== client) previous.socket.close();
-    send(client, { t: 'start', seed: this.startInfo.seed, map: this.map, players: this.startInfo.players, you: seat.gameSlot, token: seat.token });
-    sendBinary(client, encodeHistoryFrame(this.turn, this.history));
-    send(client, { t: 'go' });
-    this.broadcast({ t: 'back', slot: seat.gameSlot });
-    console.log(`[${this.id}] player ${seat.gameSlot} rejoined at turn ${this.turn}`);
-    return true;
-  }
-}
-
-/** Measure every client's round trip (shown in the lobby). */
+/** Measure every client's round trip (shown in the lobby); lobby members see each other's. */
 setInterval(() => {
-  const stamp = Date.now() - serverEpoch;
-  const ping = encodePingFrame(Bin.Ping, stamp);
-  for (const c of clients) sendBinary(c, ping);
-  // Lobby members see each other's connection quality.
+  pingClients(clients);
   for (const r of rooms.values()) if (!r.started) r.broadcastState();
 }, PING_MS);
-
-function onBinary(client: Client, data: Uint8Array): void {
-  if (data.length === 0) return;
-  const room = client.room;
-  switch (data[0]) {
-    case Bin.Cmd:
-      room?.command(client, data.subarray(1));
-      break;
-    case Bin.Hash: {
-      try {
-        const r = new ByteReader(data, 1);
-        room?.recordHash(client, r.uv(), r.u32());
-      } catch {
-        // Malformed hash frames are ignored.
-      }
-      break;
-    }
-    case Bin.Pong: {
-      try {
-        const stamp = new ByteReader(data, 1).uv();
-        client.ping = Math.max(0, Date.now() - serverEpoch - stamp);
-      } catch {
-        // Ignored.
-      }
-      break;
-    }
-  }
-}
 
 function onMessage(client: Client, msg: ClientMessage): void {
   const room = client.room;
@@ -621,7 +326,7 @@ function onMessage(client: Client, msg: ClientMessage): void {
       if (room) room.remove(client);
       const info = mapBySlug(msg.map) ?? mapBySlug(DEFAULT_MAP) ?? maps[0];
       if (!info) return fail('No maps are available on this server.');
-      const r = new Room(String(msg.name ?? '').trim().slice(0, 32) || `${client.name}'s Game`, info);
+      const r = new Room(host, String(msg.name ?? '').trim().slice(0, 32) || `${client.name}'s Game`, info);
       rooms.set(r.id, r);
       r.add(client);
       r.broadcastState();
@@ -669,6 +374,7 @@ function onMessage(client: Client, msg: ClientMessage): void {
       room?.loaded(client);
       break;
     case 'rejoin': {
+      // Matches run here only without workers; a worker's players rejoin on its own socket.
       const target = [...rooms.values()].find((r) => r.rejoin(client, String(msg.token)));
       if (!target) send(client, { t: 'norejoin' });
       break;
@@ -676,35 +382,33 @@ function onMessage(client: Client, msg: ClientMessage): void {
   }
 }
 
-const wss = new WebSocketServer({ server: http, path: '/ws', perMessageDeflate: false, maxPayload: 64 * 1024 });
-wss.on('connection', (socket) => {
-  // Lockstep messages are tiny and latency-bound: never let Nagle batch them.
-  (socket as unknown as { _socket?: { setNoDelay?: (on: boolean) => void } })._socket?.setNoDelay?.(true);
-  const client: Client = { socket, name: 'Commander', room: undefined, ping: 0 };
-  clients.add(client);
-  socket.on('message', (raw, isBinary) => {
-    if (isBinary) {
-      const data = raw instanceof Buffer ? raw : Buffer.concat(raw as Buffer[]);
-      onBinary(client, new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      return;
-    }
-    let msg: ClientMessage;
-    try {
-      msg = JSON.parse(String(raw)) as ClientMessage;
-    } catch {
-      return;
-    }
-    onMessage(client, msg);
-  });
-  socket.on('close', () => {
-    clients.delete(client);
-    client.room?.disconnected(client);
-  });
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
+wss.on('connection', (socket) => acceptClient(socket, clients, onMessage));
+
+http.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+  const path = (req.url ?? '').split('?')[0];
+  if (path === '/ws') {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    return;
+  }
+  const worker = /^\/ws\/(\d+)$/.exec(path ?? '') && workers[Number(path!.slice(4))];
+  if (worker?.child.connected) {
+    // The worker completes the handshake on the same TCP socket; nothing more passes through here.
+    worker.child.send(
+      { t: 'upgrade', req: { method: req.method ?? 'GET', url: req.url ?? '', headers: req.headers }, head: head.toString('base64') } satisfies ToWorker,
+      socket as Socket,
+    );
+    return;
+  }
+  socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
 });
+
+for (let i = 0; i < WORKER_COUNT; i++) spawnWorker(i);
 
 void refreshMaps().then(() => {
   http.listen(PORT, () => {
     const source = ASSET_BASE ? `asset base ${ASSET_BASE}` : `local ${ASSETS}`;
-    console.log(`generals-web server on http://localhost:${PORT}  (assets: ${source}, ${maps.length} maps)`);
+    const games = WORKER_COUNT ? `${WORKER_COUNT} game workers` : 'matches in this process';
+    console.log(`generals-web server on http://localhost:${PORT}  (assets: ${source}, ${maps.length} maps, ${games})`);
   });
 });

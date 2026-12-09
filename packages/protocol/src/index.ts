@@ -141,6 +141,8 @@ export type ClientMessage =
   | { t: 'start' }
   /** Reconnect to a running match with the token from `start`. */
   | { t: 'rejoin'; token: string }
+  /** First message on a game worker's socket (`start.ws`): take the seat with the token from `start`. */
+  | { t: 'attach'; token: string }
   | { t: 'loaded' };
 
 export type ServerMessage =
@@ -149,7 +151,11 @@ export type ServerMessage =
   /** The room you are in (sent on every change); null when you left or it closed. */
   | { t: 'room'; room: RoomState | null; you: number }
   | { t: 'error'; message: string }
-  | { t: 'start'; seed: number; map: string; players: PlayerSetup[]; you: number; token: string }
+  /**
+   * The match starts. `ws`, when set, is the WebSocket path of the game worker that runs it: the
+   * client connects there, sends `attach`, and plays over that socket.
+   */
+  | { t: 'start'; seed: number; map: string; players: PlayerSetup[]; you: number; token: string; ws?: string }
   | { t: 'norejoin' }
   | { t: 'away'; slot: number; seconds: number }
   | { t: 'back'; slot: number }

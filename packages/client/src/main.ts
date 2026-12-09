@@ -50,23 +50,31 @@ let errorText = '';
 let errorTimer: ReturnType<typeof setTimeout> | undefined;
 
 const REJOIN_KEY = 'gw.rejoin';
+/** WebSocket path of the game worker running our match (absent when the lobby process runs it). */
+const REJOIN_WS_KEY = 'gw.rejoin.ws';
 
-function rejoinToken(): string | null {
+function rejoinToken(): { token: string; ws: string | null } | null {
   try {
-    return sessionStorage.getItem(REJOIN_KEY);
+    const token = sessionStorage.getItem(REJOIN_KEY);
+    return token ? { token, ws: sessionStorage.getItem(REJOIN_WS_KEY) } : null;
   } catch {
     return null;
   }
 }
 
-function setRejoinToken(token: string | null): void {
+function setRejoinToken(token: string | null, ws?: string): void {
   try {
     if (token) sessionStorage.setItem(REJOIN_KEY, token);
     else sessionStorage.removeItem(REJOIN_KEY);
+    if (token && ws) sessionStorage.setItem(REJOIN_WS_KEY, ws);
+    else sessionStorage.removeItem(REJOIN_WS_KEY);
   } catch {
     // Rejoin after reload is a convenience.
   }
 }
+
+/** Only game worker paths the server could have handed out. */
+const isWorkerPath = (ws: string | null | undefined): ws is string => typeof ws === 'string' && /^\/ws\/\d+$/.test(ws);
 
 function storedName(): string {
   try {
@@ -320,27 +328,54 @@ function autoPlay(net: Connection): void {
   if (room.host === mySlot && room.seats.length >= 2 && room.seats.every((s) => s.ready)) net.send({ t: 'start' });
 }
 
-async function main(): Promise<void> {
-  const net = new Connection();
-  try {
-    await net.opened;
-  } catch (error) {
-    fatal((error as Error).message);
-    return;
-  }
-  // Messages that arrive between `start` and the game being ready to consume them.
-  const early: EarlyMessages = { messages: [], recording: false };
+/** Buffers the messages that arrive between `start` and the game being ready to consume them. */
+function recordEarly(net: Connection, early: EarlyMessages): void {
   net.on((msg) => {
     if (early.recording && (msg.t === 'history' || msg.t === 'turn' || msg.t === 'go')) {
       early.messages.push(msg);
     }
   });
+}
+
+/**
+ * The match runs in a game worker: connect to it, take our seat, and play over that socket. The
+ * lobby socket is closed (the lobby already released us).
+ */
+async function joinWorker(lobbyNet: Connection, ws: string, token: string, early: EarlyMessages): Promise<Connection> {
+  const gameNet = new Connection(ws);
+  recordEarly(gameNet, early);
+  await gameNet.opened;
+  gameNet.send({ t: 'attach', token });
+  lobbyNet.close();
+  return gameNet;
+}
+
+async function main(): Promise<void> {
+  const saved = rejoinToken();
+  // After a reload mid-match, reconnect straight to the worker running it.
+  const net = new Connection(saved && isWorkerPath(saved.ws) ? saved.ws : '/ws');
+  try {
+    await net.opened;
+  } catch (error) {
+    if (saved?.ws) {
+      // The worker is gone (restart or crash): back to the lobby.
+      setRejoinToken(null);
+      location.reload();
+      return;
+    }
+    fatal((error as Error).message);
+    return;
+  }
+  const early: EarlyMessages = { messages: [], recording: false };
+  recordEarly(net, early);
   const hello = (): void => net.send({ t: 'hello', name: storedName() || `Commander ${Math.floor(Math.random() * 900 + 100)}` });
   const off = net.on((msg: NetMessage) => {
     switch (msg.t) {
       case 'norejoin':
         setRejoinToken(null);
-        hello();
+        // A worker socket has no lobby: reload into the lobby.
+        if (saved?.ws) location.reload();
+        else hello();
         break;
       case 'maps':
         maps = msg.maps;
@@ -368,20 +403,29 @@ async function main(): Promise<void> {
       case 'start': {
         off();
         lobby.remove();
-        setRejoinToken(msg.token);
+        // On a worker socket (rejoin), keep the worker path we connected with.
+        const ws = isWorkerPath(msg.ws) ? msg.ws : saved?.ws && isWorkerPath(saved.ws) ? saved.ws : undefined;
+        setRejoinToken(msg.token, ws);
         early.recording = true;
         showLoading('Loading…');
-        runGame(net, msg, showLoading, early, () => setRejoinToken(null)).catch((error: unknown) => {
-          console.error(error);
-          showLoading(`Failed to start: ${(error as Error).message}`);
-        });
+        const gameNet = isWorkerPath(msg.ws) ? joinWorker(net, msg.ws, msg.token, early) : Promise.resolve(net);
+        gameNet
+          .then((n) => runGame(n, msg, showLoading, early, () => setRejoinToken(null)))
+          .catch((error: unknown) => {
+            console.error(error);
+            showLoading(`Failed to start: ${(error as Error).message}`);
+            if (isWorkerPath(msg.ws)) {
+              // The game worker was unreachable (restarting): this match is lost, back to the lobby.
+              setRejoinToken(null);
+              setTimeout(() => location.reload(), 2500);
+            }
+          });
         break;
       }
     }
   });
-  const token = rejoinToken();
-  if (token) {
-    net.send({ t: 'rejoin', token });
+  if (saved) {
+    net.send({ t: 'rejoin', token: saved.token });
   } else {
     hello();
   }

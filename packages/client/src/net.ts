@@ -28,7 +28,9 @@ export class Connection {
   bytesIn = 0;
   bytesOut = 0;
 
-  constructor(url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`) {
+  /** `path` is the server's WebSocket path: '/ws' for the lobby, or a game worker's from `start.ws`. */
+  constructor(path = '/ws') {
+    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
     this.socket = new WebSocket(url);
     this.socket.binaryType = 'arraybuffer';
     this.opened = new Promise((resolve, reject) => {
@@ -66,6 +68,10 @@ export class Connection {
 
   onClose(listener: () => void): void {
     this.socket.addEventListener('close', listener);
+  }
+
+  close(): void {
+    this.socket.close();
   }
 
   send(msg: ClientMessage): void {
