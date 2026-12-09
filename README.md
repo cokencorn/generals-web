@@ -84,6 +84,7 @@ Useful commands:
 | Command | Purpose |
 |---|---|
 | `npm run typecheck` | Type-check the whole monorepo |
+| `npm test` | Run the test suites (see [Tests](#tests)) |
 | `npm run build` | Production client build |
 | `npm start` | Run the server without file watching |
 
@@ -105,6 +106,12 @@ browser ──/ws────▶ lobby process   HTTP, game data, game browser, 
 - `GW_WORKERS` sets the number of workers: the default is CPU cores − 1, at most 8. `GW_WORKERS=0` runs matches inside the lobby process, as in earlier versions.
 
 On a 4-vCPU server that means 3 game workers, plus the lobby and the HTTPS proxy on the remaining core.
+
+### Tests
+
+`npm test` runs every `*.test.ts` with Node's built-in test runner. Extra options pass through, e.g. `npm test -- --test-name-pattern=guard`.
+
+Some tests read game data: rules, maps and models. They look for it in `GW_ASSETS`, then in `./assets` (git-ignored), then in `~/Documents/generals-assets`. Without game data, those test files are skipped with a notice, and the rest still run. The rule-dependent tests expect the test asset set (Tournament Desert scope), so the most reliable setup is a clone of the asset set in `./assets`.
 
 ### Asset sources
 

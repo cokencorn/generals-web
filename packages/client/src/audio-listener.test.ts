@@ -5,8 +5,9 @@ import { Rules } from '@gw/sim/rules.ts';
 import { AudioData, ST } from './audio/data.ts';
 import { PlayingSound } from './audio/sound.ts';
 import { cameraAudioListener } from './audio/listener.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
-const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
 const settings = new AudioData(rules).settings;
 
 test('audio listener moves toward the camera and limits height on close zoom', () => {

@@ -5,8 +5,9 @@ import * as THREE from 'three';
 import { Rules } from '@gw/sim/rules.ts';
 import { TemplateStore } from '@gw/sim/templates.ts';
 import { RadiusCursor, radiusCursorDefinition, radiusCursorOpacity } from './radius-cursor.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
-const json = JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8'));
+const json = JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8'));
 const rules = new Rules(json);
 
 test('capture has no invented area circle and every shipped radius command resolves to original UI art', () => {
@@ -19,7 +20,7 @@ test('capture has no invented area circle and every shipped radius command resol
     const block = radiusCursorDefinition(rules, type);
     assert.ok(block, type);
     const texture = block.get('Texture')!.toLowerCase();
-    assert.ok(existsSync(new URL(`../../../assets/vfs/art/textures/${texture}.dds`, import.meta.url)) || existsSync(new URL(`../../../assets/vfs/art/textures/${texture}.tga`, import.meta.url)), texture);
+    assert.ok(existsSync(gameData(`vfs/art/textures/${texture}.dds`)) || existsSync(gameData(`vfs/art/textures/${texture}.tga`)), texture);
   }
 });
 

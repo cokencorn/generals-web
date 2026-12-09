@@ -6,9 +6,10 @@ import type { Game } from '@gw/sim/game.ts';
 import type { AudioSystem } from './audio/index.ts';
 import { AudioData, ST } from './audio/data.ts';
 import { SoundDirector } from './sound-director.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
 test('research plays its named completion and unit sounds, with EVA only as a fallback', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const definitions = new AudioData(rules);
   const played: string[] = [];
   const evas: string[] = [];
@@ -31,7 +32,7 @@ test('research plays its named completion and unit sounds, with EVA only as a fa
 });
 
 test('open silo hiss starts once, stops on launch, and cannot start unseen', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const block = rules.get('Object', 'ChinaNuclearMissileLauncher')!;
   let visible = true;
   let starts = 0, stops = 0;
@@ -62,7 +63,7 @@ test('open silo hiss starts once, stops on launch, and cannot start unseen', () 
 });
 
 test('field loops and projectile whistles have independent lifecycles and one-shots do not restart', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const played: string[] = [];
   const handles: Array<{ playing: boolean; stop(): void; setPosition(): void }> = [];
   const audio = { definitions: new AudioData(rules), play: (name: string) => {
@@ -113,7 +114,7 @@ test('transport and generic positional sounds cannot reveal activity hidden by f
 });
 
 test('critical nuclear FX audio remains audible in fog while shrouded shell audio is silent', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const definitions = new AudioData(rules);
   const played: string[] = [];
   const director = Object.create(SoundDirector.prototype) as SoundDirector;
@@ -126,9 +127,9 @@ test('critical nuclear FX audio remains audible in fog while shrouded shell audi
 });
 
 test('crate pickup audio respects the original player-only audience and shroud flags', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const definitions = new AudioData(rules);
-  definitions.addRules(JSON.parse(readFileSync(new URL('../../../assets/build/audio/audio-rules.json', import.meta.url), 'utf8')));
+  definitions.addRules(JSON.parse(readFileSync(gameData('build/audio/audio-rules.json'), 'utf8')));
   const played: string[] = [];
   const director = Object.create(SoundDirector.prototype) as SoundDirector;
   let owner = 1, visible = true;
@@ -148,7 +149,7 @@ test('crate pickup audio respects the original player-only audience and shroud f
 });
 
 test('power initiation uses its source position and audience while target audio stays at the target', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const played: Array<{ name: string; position: unknown }> = [];
   const director = Object.create(SoundDirector.prototype) as SoundDirector;
   Object.assign(director, {
@@ -168,7 +169,7 @@ test('power initiation uses its source position and audience while target audio 
 });
 
 test('burning audio follows its sound flags through visibility and extinction', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const definitions = new AudioData(rules);
   const treeName = rules.names('Object').find((name) => rules.get('Object', name)!.modules('FlammableUpdate').some((m) => m.get('BurningSoundName') === 'GenericFireMediumLoop'));
   assert.ok(treeName);
@@ -191,9 +192,9 @@ test('burning audio follows its sound flags through visibility and extinction', 
 });
 
 test('player-only FX audio requires the original owning object', () => {
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const definitions = new AudioData(rules);
-  definitions.addRules(JSON.parse(readFileSync(new URL('../../../assets/build/audio/audio-rules.json', import.meta.url), 'utf8')));
+  definitions.addRules(JSON.parse(readFileSync(gameData('build/audio/audio-rules.json'), 'utf8')));
   const played: string[] = [];
   const director = Object.create(SoundDirector.prototype) as SoundDirector;
   Object.assign(director, { you: 0, audio: { definitions, play: (name: string) => played.push(name) }, seen: () => true });

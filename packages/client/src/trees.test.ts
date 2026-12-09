@@ -7,8 +7,9 @@ import { Rules } from '@gw/sim/rules.ts';
 import { TreeSystem } from './trees.ts';
 import { Drawable } from './drawable/drawable.ts';
 import { NULL_FX } from './drawable/fx-api.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
-const templates = new TemplateStore(new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8'))));
+const templates = new TemplateStore(new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8'))));
 
 test('simulation-driven palms keep their authoritative pose independent of render frame rate', () => {
   for (const fps of [30, 60, 144]) {

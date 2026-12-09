@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as THREE from 'three';
 import { cloneW3DMaterial, createMaterial, teamVariant } from './w3d/materials.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
 test('selection/stealth material clones preserve live textures and can still change team colour', () => {
   const texture = new THREE.Texture();
@@ -26,7 +27,7 @@ test('shipped dozer geometry retains team-color eligibility through model constr
   const { readFileSync } = await import('node:fs');
   const { W3DAssetManager, setTeamColor } = await import('./w3d/index.ts');
   const assets = new W3DAssetManager(async (path) => {
-    try { const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+    try { const b = readFileSync(gameData(`vfs/${path}`)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
     catch { return null; }
   });
   Object.assign(assets, { textures: { get: async (name: string) => { const t = new THREE.Texture(); t.name = name; return t; } } });
@@ -73,7 +74,7 @@ test('linear texture mapping preserves original rates, offsets, scale and ClampF
 test('shipped EMP sphere animates its atlas at original integer-millisecond cadence', async () => {
   const { readFileSync } = await import('node:fs');
   const { parseW3D } = await import('./w3d/parse.ts');
-  const b = readFileSync(new URL('../../../assets/vfs/art/w3d/exempsphere.w3d', import.meta.url));
+  const b = readFileSync(gameData('vfs/art/w3d/exempsphere.w3d'));
   const parsed = parseW3D(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
   let checked = 0;
   for (const mesh of parsed.meshes) for (const vm of mesh.vertexMaterials) {

@@ -6,9 +6,10 @@ import { decodeMap } from '@gw/sim/map.ts';
 import { Rules } from '@gw/sim/rules.ts';
 import { TemplateStore } from '@gw/sim/templates.ts';
 import { publicTimers } from './superweapon-timers.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
 test('public timers include enemy superweapons, deduplicate modules, and never mutate recharge state', () => {
-  const json = (path: string) => JSON.parse(readFileSync(new URL(`../../../assets/build/${path}`, import.meta.url), 'utf8'));
+  const json = (path: string) => JSON.parse(readFileSync(gameData(`build/${path}`), 'utf8'));
   const map = decodeMap(json('maps/tournament-desert/map.json'));
   map.objects = [];
   const game = new Game(map, new TemplateStore(new Rules(json('mvp-rules.json'))), [

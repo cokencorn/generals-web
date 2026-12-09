@@ -7,10 +7,11 @@ import { Game, type GameObject, type Order } from './game.ts';
 import { decodeMap } from './map.ts';
 import { Rules } from './rules.ts';
 import { ENGINE_FRAMES_PER_TICK, SIM_HZ, TemplateStore } from './templates.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
-const rulesJson = JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8'));
-const mapJson = JSON.parse(readFileSync(new URL('../../../assets/build/maps/tournament-desert/map.json', import.meta.url), 'utf8'));
-const bones = JSON.parse(readFileSync(new URL('../../../assets/build/bones.json', import.meta.url), 'utf8'));
+const rulesJson = JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8'));
+const mapJson = JSON.parse(readFileSync(gameData('build/maps/tournament-desert/map.json'), 'utf8'));
+const bones = JSON.parse(readFileSync(gameData('build/bones.json'), 'utf8'));
 
 /** Real shipped rules on flat terrain, with distant bases keeping both players alive. */
 function fixture(): Game {

@@ -6,12 +6,13 @@ import { W3DAssetManager } from './w3d/index.ts';
 import { parseW3D } from './w3d/parse.ts';
 import { naturalAnimationDuration, randomAnimationStart, maintainedAnimationStart } from './w3d/animation.ts';
 import { visibilityNodeName, pivotObjectName } from './w3d/hierarchy.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
 for (const name of ['nbairfield', 'abarfrccmd']) {
   test(`${name} lights follow original W3D visibility at 30/60/144 Hz rendering`, async () => {
     const fetchFile = async (path: string): Promise<ArrayBuffer | null> => {
       try {
-        const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url));
+        const b = readFileSync(gameData(`vfs/${path}`));
         return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
       } catch { return null; }
     };
@@ -78,9 +79,9 @@ for (const [objectName, modelName] of [['ChinaAirfield', 'nbairfield'], ['Americ
     const { parseDrawModules } = await import('./drawable/draw-module.ts');
     const { NULL_FX } = await import('./drawable/fx-api.ts');
     const { Rules } = await import('@gw/sim/rules.ts');
-    const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+    const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
     const fetchFile = async (path: string): Promise<ArrayBuffer | null> => {
-      try { const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+      try { const b = readFileSync(gameData(`vfs/${path}`)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
       catch { return null; }
     };
     const source = parseW3D((await fetchFile(`art/w3d/${modelName}.w3d`))!);
@@ -113,9 +114,9 @@ for (const [objectName, modelName] of [['ChinaAirfield', 'nbairfield'], ['Americ
 
 test('baked Ranger projectile origins match the original firing animation poses', async () => {
   const { findBone } = await import('./w3d/index.ts');
-  const bones = JSON.parse(readFileSync(new URL('../../../assets/build/bones.json', import.meta.url), 'utf8')).AmericaInfantryRanger;
+  const bones = JSON.parse(readFileSync(gameData('build/bones.json'), 'utf8')).AmericaInfantryRanger;
   const assets = new W3DAssetManager(async (path) => {
-    try { const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+    try { const b = readFileSync(gameData(`vfs/${path}`)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
     catch { return null; }
   });
   Object.assign(assets, { textures: { get: async () => new THREE.Texture() } });
@@ -137,9 +138,9 @@ test('baked Ranger projectile origins match the original firing animation poses'
 
 test('nuclear silo launch bone is sampled from the final open-platform frame', async () => {
   const { findBone } = await import('./w3d/index.ts');
-  const bones = JSON.parse(readFileSync(new URL('../../../assets/build/bones.json', import.meta.url), 'utf8')).ChinaNuclearMissileLauncher;
+  const bones = JSON.parse(readFileSync(gameData('build/bones.json'), 'utf8')).ChinaNuclearMissileLauncher;
   const assets = new W3DAssetManager(async (path) => {
-    try { const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+    try { const b = readFileSync(gameData(`vfs/${path}`)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
     catch { return null; }
   });
   Object.assign(assets, { textures: { get: async () => new THREE.Texture() } });
@@ -165,9 +166,9 @@ test('logic-requested silo animation duration scales the actual platform pose', 
   const { NULL_FX } = await import('./drawable/fx-api.ts');
   const { Rules } = await import('@gw/sim/rules.ts');
   const { findBone } = await import('./w3d/index.ts');
-  const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+  const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
   const assets = new W3DAssetManager(async (path) => {
-    try { const b = readFileSync(new URL(`../../../assets/vfs/${path}`, import.meta.url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
+    try { const b = readFileSync(gameData(`vfs/${path}`)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
     catch { return null; }
   });
   Object.assign(assets, { textures: { get: async () => new THREE.Texture() } });

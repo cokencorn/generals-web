@@ -11,8 +11,9 @@ import { WorldView } from './world-view.ts';
 import { InputController as Input } from './input.ts';
 import { ParticleManager } from './fx/particles.ts';
 import { ParticleRenderer, TextureStore } from './fx/renderer.ts';
+import { gameData } from '../../../tools/test/game-data.ts';
 
-const rules = new Rules(JSON.parse(readFileSync(new URL('../../../assets/build/mvp-rules.json', import.meta.url), 'utf8')));
+const rules = new Rules(JSON.parse(readFileSync(gameData('build/mvp-rules.json'), 'utf8')));
 
 test('hidden MineFX and other attached particles never enter the renderer, including existing particles', async () => {
   const scene = new THREE.Scene();
@@ -45,7 +46,7 @@ test('hidden MineFX and other attached particles never enter the renderer, inclu
 });
 
 test('fog concealment also protects radar/picking, allies see mines, and nofog does not reveal stealth', () => {
-  const map = decodeMap(JSON.parse(readFileSync(new URL('../../../assets/build/maps/tournament-desert/map.json', import.meta.url), 'utf8')));
+  const map = decodeMap(JSON.parse(readFileSync(gameData('build/maps/tournament-desert/map.json'), 'utf8')));
   map.objects = [];
   const game = new Game(map, new TemplateStore(rules), [
     { slot: 0, name: 'Owner', faction: 'FactionChina', color: 0xff0000, team: 1 },
@@ -64,7 +65,7 @@ test('fog concealment also protects radar/picking, allies see mines, and nofog d
 
 
 test('selected and hovered enemies disappear from the HUD when concealment returns', () => {
-  const map = decodeMap(JSON.parse(readFileSync(new URL('../../../assets/build/maps/tournament-desert/map.json', import.meta.url), 'utf8')));
+  const map = decodeMap(JSON.parse(readFileSync(gameData('build/maps/tournament-desert/map.json'), 'utf8')));
   map.objects = [];
   const game = new Game(map, new TemplateStore(rules), [
     { slot: 0, name: 'Viewer', faction: 'FactionAmerica', color: 0xff0000 },
@@ -129,7 +130,7 @@ test('visible Overlord add-ons retain effects while concealed carriers hide both
 
 
 test('salvage models require local GLA science even with allied vision or fog disabled', () => {
-  const map = decodeMap(JSON.parse(readFileSync(new URL('../../../assets/build/maps/tournament-desert/map.json', import.meta.url), 'utf8')));
+  const map = decodeMap(JSON.parse(readFileSync(gameData('build/maps/tournament-desert/map.json'), 'utf8')));
   map.objects = [];
   const game = new Game(map, new TemplateStore(rules), [
     { slot: 0, name: 'USA', faction: 'FactionAmerica', color: 0xff0000, team: 1 },
