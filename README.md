@@ -108,8 +108,31 @@ Requirements for a remote asset host:
 - **A map index.** The lobby reads its map list from `build/maps/index.json`. `npm run assets:map` writes it, and `npm run assets:map-index` regenerates it for maps that are already built.
 - **Lowercase paths.** A static host must store files with the lowercase names the pipeline writes.
 
-> [!NOTE]
-> Hosted game data is for the invite-only test group. Never put a public, unauthenticated asset host online.
+### Publishing to object storage (Hetzner, AWS S3, any S3-compatible store)
+
+`npm run publish:cdn` builds the optimised bundle and uploads it. It only uploads files not already in the bucket, and uploads the manifest last, so players never see a half-finished update.
+
+```bash
+export AWS_ACCESS_KEY_ID=…  AWS_SECRET_ACCESS_KEY=…      # Hetzner: Object Storage → S3 credentials
+GW_ASSETS=/path/to/generals-cdn GW_MAPS=tournament-desert \
+  npm run publish:cdn -- --upload --bucket <bucket> --hetzner fsn1 --cors https://<game-origin>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--hetzner fsn1` | Hetzner location (`fsn1`, `nbg1`, `hel1`). Short for `--endpoint https://fsn1.your-objectstorage.com --region fsn1`. |
+| `--region R` | AWS S3 region (when not using `--hetzner`). |
+| `--endpoint URL` / `--path-style` | Any other S3-compatible store. |
+| `--cors ORIGIN` | Also sets the bucket's CORS rule. Use the game server's origin, or `*`. |
+| `--prefix P/` | Upload under a folder inside the bucket. |
+| `--no-music` | Leave out the music tracks. |
+
+When it finishes, it prints the `GW_ASSET_BASE` to give the game server.
+
+> [!IMPORTANT]
+> The game data is EA's. It is for the test group only:
+> - Hetzner: make the bucket **public** so browsers can read files. Public Hetzner buckets still deny listing, so nobody can browse the contents.
+> - Share the asset URL only with testers, and never link it from this repo or anywhere public.
 
 ## Engine reference
 

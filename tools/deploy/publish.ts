@@ -18,18 +18,31 @@
  *
  * Usage:
  *   node tools/deploy/publish.ts [--out DIR] [--no-music] [--legacy-textures]            (dry run)
- *   node tools/deploy/publish.ts --upload --bucket NAME --region REGION [--prefix P/]      (uploads)
- *   node tools/deploy/publish.ts --plain --out DIR                                         (plain copy)
- * --plain copies the same files to DIR/<logical path> instead (a GW_ASSETS folder the Node server
- * serves as-is, e.g. the repo's assets/).
+ *   node tools/deploy/publish.ts --upload --bucket NAME --hetzner fsn1 [--cors ORIGIN]  (Hetzner Object Storage)
+ *   node tools/deploy/publish.ts --upload --bucket NAME --region REGION [--prefix P/]  (AWS S3)
+ *   node tools/deploy/publish.ts --upload --bucket NAME --region R --endpoint URL [--path-style]  (other S3-compatible)
+ *   node tools/deploy/publish.ts --plain --out DIR                                     (plain copy)
+ * --plain copies the same files to DIR/<logical path> instead: a folder any static host, or a game
+ * server via GW_ASSETS, serves as-is (the private generals-cdn repo is made this way).
  * GW_MAPS (comma-separated map slugs) limits build/maps to those maps; run scan.ts with the same value.
- * Credentials for --upload come from the default AWS provider chain (env, profile, SSO).
+ *
+ * --hetzner LOCATION  shorthand for --endpoint https://LOCATION.your-objectstorage.com --region LOCATION
+ *                     (fsn1, nbg1, hel1)
+ * --cors ORIGIN       also sets the bucket's CORS rule (GET/HEAD from ORIGIN, '*' for any) so browsers
+ *                     on the game's origin may read the assets
+ * --path-style        bucket in the URL path instead of the host name (some self-hosted S3 servers)
+ * Credentials for --upload come from the default AWS provider chain (env AWS_ACCESS_KEY_ID /
+ * AWS_SECRET_ACCESS_KEY, profile, SSO); for Hetzner, an Object Storage access key pair.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { dirname, extname, join, relative } from 'node:path';
 import { brotliCompressSync, constants as zlib } from 'node:zlib';
 import { ASSETS, BUILD, VFS, collectMvpAssets } from '../asset-pipeline/src/mvp-assets.ts';
+import { buildMapIndex } from '../asset-pipeline/src/build-map-index.ts';
+import type { BuildMiddleware } from '@smithy/types';
+import type { PutBucketCorsCommandInput, PutBucketCorsCommandOutput } from '@aws-sdk/client-s3';
 
 const args = process.argv.slice(2);
 const option = (name: string): string | undefined => {
@@ -39,7 +52,11 @@ const option = (name: string): string | undefined => {
 const OUT = option('--out') ?? join(ASSETS, 'dist-cdn');
 const UPLOAD = args.includes('--upload');
 const BUCKET = option('--bucket');
-const REGION = option('--region');
+const HETZNER = option('--hetzner');
+const REGION = option('--region') ?? HETZNER;
+const ENDPOINT = option('--endpoint') ?? (HETZNER ? `https://${HETZNER}.your-objectstorage.com` : undefined);
+const PATH_STYLE = args.includes('--path-style');
+const CORS_ORIGIN = option('--cors');
 const PREFIX = (option('--prefix') ?? '').replace(/^\/+/, '');
 const MUSIC = !args.includes('--no-music');
 const LEGACY_TEXTURES = args.includes('--legacy-textures');
@@ -93,12 +110,22 @@ const mvp = collectMvpAssets();
 add('build/mvp-rules.json', join(BUILD, 'mvp-rules.json'), 'rules');
 add('build/bones.json', join(BUILD, 'bones.json'), 'rules');
 for (const slug of MAPS ?? ['']) {
-  addTree(join(BUILD, 'maps', slug), 'maps');
+  addTree(join(BUILD, 'maps', slug), 'maps', (n) => n !== 'index.json');
 }
+// The lobby's map list (game servers read it when their assets are remote): always regenerated so it
+// names exactly the maps shipped here.
+const mapIndex = buildMapIndex(join(BUILD, 'maps'), MAPS);
+const mapIndexFile = join(mkdtempSync(join(tmpdir(), 'gw-publish-')), 'index.json');
+writeFileSync(mapIndexFile, JSON.stringify(mapIndex, null, 2));
+add('build/maps/index.json', mapIndexFile, 'maps');
+console.log(`  map index: ${mapIndex.maps.map((m) => m.slug).join(', ') || '(no maps)'}`);
 addTree(join(BUILD, 'ui'), 'ui');
 addTree(join(BUILD, 'audio'), 'audio', (n) => n.endsWith('.json') || n.endsWith('.webm'));
-// build/tex may hold textures from a wider rules set; ship only the ones these rules reach.
-addTree(join(BUILD, 'tex'), 'textures', (n) => n === 'manifest.json' || (n.endsWith('.ktx2') && mvp.textures.has(n.slice(0, -5))));
+// build/tex may hold textures from a wider rules set; ship only the ones these rules reach. A texture
+// counts as reached whether or not its DDS/TGA source is present (missingTextures): a plain export such
+// as generals-cdn carries the KTX2 builds but not vfs/art/textures.
+const reachedTexture = (base: string): boolean => mvp.textures.has(base) || mvp.missingTextures.has(base);
+addTree(join(BUILD, 'tex'), 'textures', (n) => n === 'manifest.json' || (n.endsWith('.ktx2') && reachedTexture(n.slice(0, -5))));
 
 for (const path of mvp.w3d) {
   add(`vfs/${path}`, join(VFS, path), 'models');
@@ -227,14 +254,55 @@ if (!UPLOAD) {
   }
   console.log(`  ... ${objects.length} hashed objects (skipping keys that already exist), then`);
   console.log(`  PUT ${PREFIX}asset-manifest.json  application/json br  Cache-Control: no-cache  (last)`);
-  console.log('Run with --upload --bucket NAME --region REGION [--prefix P/] to upload.');
+  console.log('Run with --upload --bucket NAME (--hetzner LOCATION | --region REGION [--endpoint URL]) [--prefix P/] to upload.');
 } else {
   if (!BUCKET || !REGION) {
-    console.error('--upload needs --bucket and --region');
+    console.error('--upload needs --bucket and --region (or --hetzner LOCATION)');
     process.exit(1);
   }
-  const { S3Client, ListObjectsV2Command, PutObjectCommand } = await import('@aws-sdk/client-s3');
-  const s3 = new S3Client({ region: REGION });
+  const { S3Client, ListObjectsV2Command, PutObjectCommand, PutBucketCorsCommand } = await import('@aws-sdk/client-s3');
+  const s3 = new S3Client({
+    region: REGION,
+    ...(ENDPOINT
+      ? {
+          endpoint: ENDPOINT,
+          forcePathStyle: PATH_STYLE,
+          // Recent SDKs add CRC32 checksum headers/trailers by default, which many S3-compatible stores
+          // reject; only send checksums where the API requires them.
+          requestChecksumCalculation: 'WHEN_REQUIRED' as const,
+          responseChecksumValidation: 'WHEN_REQUIRED' as const,
+        }
+      : {}),
+  });
+  if (CORS_ORIGIN) {
+    const cors = new PutBucketCorsCommand({
+      Bucket: BUCKET,
+      CORSConfiguration: {
+        CORSRules: [{ AllowedOrigins: [CORS_ORIGIN], AllowedMethods: ['GET', 'HEAD'], AllowedHeaders: ['*'], MaxAgeSeconds: 3600 }],
+      },
+    });
+    if (ENDPOINT) {
+      // PutBucketCors must carry an integrity check; the SDK sends a CRC32 one, which older S3-compatible
+      // servers don't know. Replace it with the classic Content-MD5 after the SDK adds it (still before signing).
+      const contentMd5: BuildMiddleware<PutBucketCorsCommandInput, PutBucketCorsCommandOutput> = (next) => async (a) => {
+        const request = a.request as { headers?: Record<string, string>; body?: unknown };
+        if (request.headers && typeof request.body === 'string') {
+          for (const h of Object.keys(request.headers)) if (/^x-amz-(sdk-)?checksum/i.test(h)) delete request.headers[h];
+          request.headers['content-md5'] = createHash('md5').update(request.body).digest('base64');
+        }
+        return next(a);
+      };
+      cors.middlewareStack.addRelativeTo(contentMd5, { name: 'gwContentMd5', relation: 'after', toMiddleware: 'flexibleChecksumsMiddleware', override: true });
+    }
+    try {
+      await s3.send(cors);
+      console.log(`set CORS on ${BUCKET}: GET/HEAD from ${CORS_ORIGIN} (Hetzner applies bucket changes within a few minutes)`);
+    } catch (err) {
+      console.warn(`could not set CORS on ${BUCKET} (${String(err)}); uploading anyway.`);
+      console.warn(`  Set it yourself: aws s3api put-bucket-cors --endpoint-url ${ENDPOINT ?? `https://s3.${REGION}.amazonaws.com`} --bucket ${BUCKET} \\`);
+      console.warn(`    --cors-configuration '{"CORSRules":[{"AllowedOrigins":["${CORS_ORIGIN}"],"AllowedMethods":["GET","HEAD"],"AllowedHeaders":["*"]}]}'`);
+    }
+  }
   const existing = new Set<string>();
   let token: string | undefined;
   do {
@@ -282,4 +350,7 @@ if (!UPLOAD) {
     }),
   );
   console.log(`uploaded ${todo.length} objects + asset-manifest.json to s3://${BUCKET}/${PREFIX}`);
+  const host = new URL(ENDPOINT ?? `https://s3.${REGION}.amazonaws.com`);
+  const base = PATH_STYLE ? `${host.origin}/${BUCKET}/${PREFIX}` : `${host.protocol}//${BUCKET}.${host.host}/${PREFIX}`;
+  console.log(`\nasset base for the game server (the bucket must be publicly readable, or behind a CDN):\n  GW_ASSET_BASE=${base.replace(/\/$/, '')}`);
 }

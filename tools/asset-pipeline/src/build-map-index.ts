@@ -15,9 +15,10 @@ export interface MapIndex {
   maps: Array<{ slug: string; starts: number }>;
 }
 
-export function writeMapIndex(mapsDir: string): MapIndex {
+/** Index of the built maps in mapsDir, or only of `slugs` when given. */
+export function buildMapIndex(mapsDir: string, slugs?: readonly string[]): MapIndex {
   const index: MapIndex = { maps: [] };
-  for (const slug of existsSync(mapsDir) ? readdirSync(mapsDir).sort() : []) {
+  for (const slug of slugs ?? (existsSync(mapsDir) ? readdirSync(mapsDir).sort() : [])) {
     const file = join(mapsDir, slug, 'map.json');
     if (!existsSync(file) || !existsSync(join(mapsDir, slug, 'tiles.bin'))) continue;
     try {
@@ -28,6 +29,11 @@ export function writeMapIndex(mapsDir: string): MapIndex {
       console.warn(`skipped unreadable ${file}`);
     }
   }
+  return index;
+}
+
+export function writeMapIndex(mapsDir: string): MapIndex {
+  const index = buildMapIndex(mapsDir);
   writeFileSync(join(mapsDir, 'index.json'), JSON.stringify(index, null, 2));
   return index;
 }
