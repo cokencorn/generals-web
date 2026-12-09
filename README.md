@@ -4,7 +4,7 @@
 
 > [!IMPORTANT]
 > This is an unofficial community project. It is **not affiliated with, endorsed by, or supported by Electronic Arts Inc.**
-> No game assets are included. **You need your own legal copy of the game** to play or develop.
+> This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host. See [Game data](#1-get-the-game-data).
 
 ---
 
@@ -41,16 +41,23 @@ See the [issue tracker](../../issues) for the up-to-date list. *(Maintainers: ke
 
 - **Node.js 24+** (the repo runs TypeScript directly through Node's built-in type stripping)
 - A browser with **WebGL2**
-- **A legal copy of Command & Conquer: Generals and Zero Hour**, for example
-  [*The Ultimate Collection* on Steam](https://store.steampowered.com/bundle/39394/Command__Conquer_The_Ultimate_Collection/) or the
-  [EA app](https://www.ea.com/games/command-and-conquer/command-and-conquer-the-ultimate-collection).
-  Both the base game and Zero Hour archives are needed, because Zero Hour loads data from Generals.
+- **Game data**: from the project's asset host, or built yourself from a Generals + Zero Hour install (see below)
 
 ## Getting started
 
-### 1. Provide your game files
+### 1. Get the game data
 
-Game data never goes into this repository (`*.big` is git-ignored). The tools read it from `~/Documents/generals-assets` by default:
+Game data never goes into this repository. Use whichever of these suits you:
+
+| Option | How |
+|---|---|
+| **Project asset host (easiest)** | No download. Start the server pointing at it: `GW_ASSET_BASE=<asset host URL> npm start`. Ask a maintainer for the URL. |
+| **Asset repository** | Clone the asset set into `./assets` (git-ignored). The server and the tests find it there: `GW_ASSETS=./assets npm start`. Ask a maintainer for access. |
+| **Build it yourself** | Extract and convert the archives from a Generals + Zero Hour install, as described below. You need this to work on the asset pipeline or on maps not yet in the asset set. |
+
+#### Building the data from a game install
+
+Both the base game and Zero Hour archives are needed, because Zero Hour loads data from Generals. The tools read them from `~/Documents/generals-assets` by default:
 
 ```
 ~/Documents/generals-assets/
@@ -61,7 +68,7 @@ Game data never goes into this repository (`*.big` is git-ignored). The tools re
 
 `GW_ASSETS` overrides that location for the server, the client dev server and the deploy tool. Some pipeline scripts still use the default path only, and making all of them honour `GW_ASSETS` is a good first contribution.
 
-### 2. Install and build the data
+Then build:
 
 ```bash
 npm install
@@ -70,14 +77,15 @@ npm run assets          # extract archives → vfs/, then build maps, rules, UI,
 
 The extract step follows the original engine's archive precedence: Zero Hour archives first, then Generals, and the first archive that has a file wins. That mirrors `Win32BIGFileSystem::init()`.
 
-### 3. Run
+### 2. Run
 
 ```bash
+npm install
 npm run dev:server      # game server + relay on http://localhost:8080
 npm run dev:client      # Vite dev client (hot reload), proxies /ws to the server
 ```
 
-Open the client, create a room, and open a second browser tab to join it.
+Prefix `dev:server` with your choice from step 1, e.g. `GW_ASSETS=./assets npm run dev:server` or `GW_ASSET_BASE=<asset host URL> npm run dev:server`. Open the client, create a room, and open a second browser tab to join it.
 
 Useful commands:
 
@@ -153,10 +161,8 @@ GW_ASSETS=/path/to/generals-cdn GW_MAPS=tournament-desert \
 
 When it finishes, it prints the `GW_ASSET_BASE` to give the game server.
 
-> [!IMPORTANT]
-> The game data is EA's. It is for the test group only:
-> - Hetzner: make the bucket **public** so browsers can read files. Public Hetzner buckets still deny listing, so nobody can browse the contents.
-> - Share the asset URL only with testers, and never link it from this repo or anywhere public.
+> [!NOTE]
+> On Hetzner, make the bucket **public** so browsers can read the files. Public Hetzner buckets still deny listing, so the contents can't be browsed.
 
 ## Engine reference
 
@@ -218,7 +224,7 @@ The additional terms in short (the full text is in LICENSE.md):
 
 ### Game assets
 
-The GPL release covers **source code only**. All game assets (art, models, textures, audio, music, video, maps, text) remain the copyrighted property of Electronic Arts Inc. and are **not** distributed with this project. You must own the game to use them.
+The GPL release covers **source code only**. All game assets (art, models, textures, audio, music, video, maps, text) remain the copyrighted property of Electronic Arts Inc. They are not part of this repository and are not covered by its license. The project's asset host serves them separately.
 
 ### Trademarks
 
