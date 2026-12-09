@@ -9,8 +9,8 @@ const VISIBLE = 2;
 const LEVEL = [0, 0.55, 1];
 
 /**
- * Fog of war / shroud for the local player. Presentation only: every client runs the same
- * deterministic sim, this merely decides what the local player gets to see.
+ * Fog of war / shroud for the local player. Presentation of the local player’s visibility. The simulation uses the same
+ * clearing radii and cell geometry when deciding which enemies may be auto-targeted.
  * Cells match height-map cells (CELL world units); vision comes from ShroudClearingRange.
  */
 export class FogOfWar {
@@ -26,7 +26,6 @@ export class FogOfWar {
   /** Blurred target brightness (0..255) the display eases toward. */
   private readonly target: Float32Array;
   private readonly scratch: Float32Array;
-  private readonly radiusCache = new Map<string, number>();
   private accumulator = 1;
   /** Enemy structures the player has seen, remembered while in fog. */
   private readonly seenStructures = new Set<number>();
@@ -51,21 +50,6 @@ export class FogOfWar {
     this.texture.magFilter = THREE.LinearFilter;
     this.texture.minFilter = THREE.LinearFilter;
     this.texture.needsUpdate = true;
-  }
-
-  private shroudRadius(o: GameObject): number {
-    const t = o.template;
-    let r = this.radiusCache.get(t.name);
-    if (r === undefined) {
-      r = t.block.num('ShroudClearingRange', t.visionRange || 0);
-      this.radiusCache.set(t.name, r);
-    }
-    // DynamicShroudClearingRangeUpdate sets the clearing range directly.
-    if (o.shroudRange !== undefined) return o.shroudRange;
-    // Battle plans (Search & Destroy) scale sight like Object::setShroudClearingRange.
-    const scaled = t.visionRange ? r * (this.game.visionOf(o) / t.visionRange) : r;
-    // Structures under construction still reveal a small area around the site.
-    return o.built < 1 ? Math.min(scaled, 60) : scaled;
   }
 
   private cellIndex(x: number, y: number): number {
@@ -95,12 +79,19 @@ export class FogOfWar {
    * enemy units only in vision, enemy structures once seen (as a remembered ghost).
    */
   isVisible(o: GameObject): boolean {
-    if (o.owner === this.you) {
+    // W3DScienceModelDraw is gated by the local player's science, not the
+    // object's owner or shared allied vision (notably GLA salvage crates).
+    const viewer = this.game.players[this.you];
+    const draws = o.template.block.blocks('Draw');
+    if (viewer && !viewer.defeated && draws.length > 0 && draws.every((d) =>
+      /^W3DScienceModelDraw\b/i.test(d.value) && !viewer.sciences.has(d.block.get('RequiredScience')?.trim() ?? '')
+    )) return false;
+    if (this.game.allied(o.owner, this.you)) {
       return true;
     }
     // Stealthed enemies are invisible unless one of our detectors reveals them.
     // (A disguised bomb truck is "stealthed" too, but shows up as the vehicle it copies.)
-    if (o.stealthed && !o.disguise && o.owner >= 0 && o.detectedUntil <= this.game.frame) {
+    if (!o.disguise && this.game.isConcealedFrom(o, this.you)) {
       return false;
     }
     if (!this.enabled) {
@@ -112,7 +103,7 @@ export class FogOfWar {
       }
       return true;
     }
-    if (o.template.isStructure || o.template.supplyBoxes > 0) {
+    if (o.template.isStructure || o.template.supplyBoxes > 0 || (o.owner < 0 && o.template.kindOf.has('SHRUBBERY'))) {
       return this.seenStructures.has(o.id) || (o.owner < 0 && this.isExploredAt(o.x, o.y));
     }
     return false;
@@ -190,10 +181,10 @@ export class FogOfWar {
     }
     for (const o of this.game.objects) {
       // Spy vision (CIA intelligence, satellite hacks) shares spied enemies' sight.
-      if (o.dead || (o.owner !== this.you && !this.game.visionSharedWith(o, this.you))) {
+      if (o.dead || o.containedIn || o.hijacking || (o.owner !== this.you && !this.game.visionSharedWith(o, this.you))) {
         continue;
       }
-      const radius = this.shroudRadius(o);
+      const radius = this.game.shroudRadius(o);
       if (radius <= 0) {
         continue;
       }

@@ -2,7 +2,7 @@
  * Builds shareable render data (geometry + materials per material pass) for a W3D mesh.
  */
 import * as THREE from 'three';
-import { createMaterial, isHouseColorMeshName, materialKey, type MaterialSpec } from './materials.ts';
+import { createMaterial, isHouseColorMeshName, isHouseColorMaterial, materialKey, type MaterialSpec } from './materials.ts';
 import { MeshFlag } from './parse.ts';
 import type { HierarchyInfo } from './hierarchy.ts';
 import type { TextureCache } from './textures.ts';
@@ -215,7 +215,7 @@ export async function buildMeshProto(mesh: W3DMesh, hierarchy: HierarchyInfo | n
     passes.push({ geometry, materials });
   }
 
-  const houseColor = passes.some((p) => p.materials.some((m) => (m.userData as { w3dHouseColor?: boolean }).w3dHouseColor));
+  const houseColor = passes.some((p) => p.materials.some(isHouseColorMaterial));
   return { name: mesh.fullName, skinned, houseColor, passes };
 }
 

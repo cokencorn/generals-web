@@ -1,0 +1,599 @@
+{
+  "scope": {
+    "factions": [
+      "USA",
+      "China",
+      "GLA"
+    ],
+    "maps": [
+      "Tournament Desert"
+    ],
+    "modes": [
+      "multiplayer"
+    ],
+    "excluded": [
+      "singleplayer",
+      "AI opponents",
+      "additional maps",
+      "general variants"
+    ]
+  },
+  "status": "in_progress",
+  "original_rules_checked": 3649,
+  "confirmed_repairs": [
+    {
+      "area": "concealment",
+      "items": [
+        "Immediate mine stealth",
+        "Mine detector rules",
+        "Fog filtering for particles, projectiles, radar, picking and placement outlines"
+      ]
+    },
+    {
+      "area": "transport",
+      "items": [
+        "Original ExitDelay",
+        "Original entry and exit sounds",
+        "Repeated unload orders cannot bypass exit gate",
+        "Forced evacuation retained for destruction/capture"
+      ]
+    },
+    {
+      "area": "weapons",
+      "items": [
+        "Turret elevation aims at target and recenters to original natural pitch",
+        "Periodic weapon clip reload",
+        "Passive emitter ExclusiveWeaponDelay",
+        "Disabled emitters, point defense and countermeasures stop firing"
+      ]
+    },
+    {
+      "area": "superweapons",
+      "items": [
+        "Reject direct weapon/switch SCUD cooldown bypass",
+        "Initial SCUD/nuclear/particle charge times",
+        "Recharge pauses while disabled",
+        "POWERED structures stop under low power",
+        "Public countdown display"
+      ]
+    },
+    {
+      "area": "interface",
+      "items": [
+        "WASD camera controls",
+        "Original command-specific radius cursor textures and rules"
+      ]
+    },
+    {
+      "area": "inherited defaults and salvage",
+      "items": [
+        "Default inactive bodies protect crates from ordinary damage",
+        "Default zero sight and transport slots; original default geometry",
+        "Elite and heroic self-healing after damage delay",
+        "Disabled auto-healing stops",
+        "Local-player science gates salvage models",
+        "Public timers only flash when recharge actually completes"
+      ]
+    },
+    {
+      "area": "reskin import",
+      "items": [
+        "35 shipped reskins no longer retain duplicate inherited draw modules",
+        "Nested reskins resolve their base before applying visual overrides",
+        "Inherited simulation modules and unmodified base templates remain intact"
+      ]
+    },
+    {
+      "area": "Tournament Desert palms",
+      "items": [
+        "27 flammable palms participate in simulation; optimized trees remain client-side",
+        "Highlander bodies, burning collision damage, deterministic vehicle toppling and stumps",
+        "Burned tree remnants retain their burned model after toppling; browser verified"
+      ]
+    },
+    {
+      "area": "weapon bonus semantics",
+      "items": [
+        "Original additive bonus stacking and unique condition flags",
+        "Rate-of-fire applies to clip and aircraft reloads, not the pre-attack windup",
+        "Temporary damage fields and death weapons inherit source damage bonuses"
+      ]
+    },
+    {
+      "area": "original simulation rate",
+      "items": [
+        "30 Hz simulation and four-tick network turns at the existing approximate 133 ms cadence",
+        "Engine-frame subsystem conversions audited for projectiles, flight, healing, mines, toppling and transport exits",
+        "Original Quad Cannon firing intervals verified at each salvage level",
+        "NO_COLLIDE objects excluded from unit collision callbacks"
+      ]
+    },
+    {
+      "area": "ranged shot delay",
+      "items": [
+        "ScudStormWeapon preserves original 100\u20131000 ms shot-delay range",
+        "Deterministic RNG selects original inclusive engine-frame delays; scalar delays do not consume extra random values"
+      ]
+    },
+    {
+      "area": "Quad Cannon salvage",
+      "items": [
+        "Ground DPS cannot regress when salvage is collected at high veterancy or with support bonuses",
+        "Regression coverage includes all four ranks, AP bullets, propaganda and Avenger support; air guns unchanged"
+      ]
+    },
+    {
+      "area": "point defense",
+      "items": [
+        "Allied missiles are excluded",
+        "Shot damage uses source bonuses and projectile armor; original independent reload timing retained"
+      ]
+    },
+    {
+      "area": "target classification",
+      "items": [
+        "Distinct original anti masks for airborne vehicles, airborne infantry, parachutes, small missiles, ballistic missiles and other projectiles"
+      ]
+    },
+    {
+      "area": "special-power target sight",
+      "items": [
+        "Original ViewObjectRange and ViewObjectDuration create temporary sight at executed target locations",
+        "Rejected or cooling-down powers do not reveal terrain"
+      ]
+    },
+    {
+      "area": "remaining original audio and effect timing",
+      "items": [
+        "Upgrade ResearchSound and UnitSpecificSound play with generic EVA only as fallback",
+        "Nuclear radiation initial FX suppression follows SuspendFXDelay while damage begins immediately"
+      ]
+    },
+    {
+      "area": "ground vehicle locomotion and suspension",
+      "items": [
+        "Wheeled reverse movement and speed-dependent turning",
+        "TurnPivotOffset rotates around original geometry bounding-circle pivot and is disabled while braking",
+        "Four wheel suspension offsets, asymmetric damping, extension bounds and chassis lift",
+        "Rear wheel powerslide rotation includes original tire rotation multiplier"
+      ]
+    },
+    {
+      "area": "ordinary weapon missile interception",
+      "items": [
+        "Normal acquisition and guard scans include flight projectiles when weapon masks allow them",
+        "Projectile targets use normal aiming, cooldowns, launch tracking, armor and damage",
+        "Safe flight iteration when interceptors remove other projectiles",
+        "Projectile health and target included in deterministic state hash",
+        "Real Patriot/SCUD interception, allied exclusion and tank anti-mask regressions pass"
+      ]
+    },
+    {
+      "area": "multiplayer alliance semantics",
+      "items": [
+        "Allied crushing protection and reverse crushing direction",
+        "Allied horde and propaganda bonuses",
+        "Friendly booby traps and enemy-only ability target validation",
+        "Allied projectile collision masks, EMP rejection, and no salvage from friendly kills",
+        "Allied and neutral building repairs; allied barracks healing and repair-pad access; original owner-only transport access preserved"
+      ]
+    },
+    {
+      "area": "ECM flight missile jamming",
+      "items": [
+        "Area effects reach flight projectiles using spatial distance and relationship filters",
+        "Subdual damage accumulates without reducing missile health",
+        "Original scatter distance redirects the missile to terrain and removes tracking",
+        "JAMMED draw state propagated to projectile rendering"
+      ]
+    },
+    {
+      "area": "damaged civilian garrisons",
+      "items": [
+        "Original 35% damage threshold evacuates living infantry",
+        "Re-entry rejected until repaired unless GARRISONABLE_UNTIL_DESTROYED",
+        "NO_GARRISON, sold and subdued containment checks"
+      ]
+    },
+    {
+      "area": "automatic targeting and stealth recovery",
+      "items": [
+        "Preserve original Stealthed and ATTACK_BUILDINGS acquisition flags and default disabled acquisition",
+        "Idle acquisition requires current shared sight; guard-point scans preserve separate original rules",
+        "Ignore ordinary structures while permitting enemy defenses and armed containers",
+        "Stop and retreat commands give undetected combat stealth units their original concealment delay; explicit attack commands remain active"
+      ]
+    },
+    {
+      "area": "individual group destinations",
+      "items": [
+        "Small groups, nearby movement and queued movement retain original relative offsets anchored to the nearest unit",
+        "Offsets capped at six geometry bounding radii; dead, contained and held units do not receive movement orders",
+        "Selection order no longer changes small-group destinations"
+      ]
+    },
+    {
+      "area": "automatic group columns and gathering",
+      "items": [
+        "Removed remaining square-grid group destinations; infantry column assignment uses original locomotor priorities, lateral preference, three/five columns and staggered rows",
+        "Vehicle columns preserve original two/three-column spacing and straight-route fallback",
+        "Shipped three-vehicle grouping threshold, six-cell corridor pathfinding, and corner-relative routes",
+        "Click-to-gather uses the original central 0.5 rectangle and separate helicopter offsets; held/contained units excluded",
+        "Rendered infantry column arrival verified with no captured browser errors"
+      ]
+    },
+    {
+      "area": "multiplicative shadow compositing",
+      "items": [
+        "Preserve destination alpha when multiplying decal shadow RGB, preventing transparent texture edges from exposing rectangular backgrounds",
+        "Browser before/after confirmed pale rectangles under infantry disappeared"
+      ]
+    },
+    {
+      "area": "independent radius decals",
+      "items": [
+        "Decal opacity and tint are now per instance while texture loading stays shared",
+        "Late texture resolution updates independent materials; unloaded/failed textures remain invisible instead of blank rectangles",
+        "Template alpha/additive shadow styles respected by default; instance materials disposed on removal",
+        "RadiusDecal original logic-frame sine phase, byte opacity and owning-player color fallback applied to delivery, shroud grid and Spectre effects",
+        "Browser scene confirmed simultaneous faint red and strong blue fields using one texture without appearance interference"
+      ]
+    },
+    {
+      "area": "explicit formations and movement damage",
+      "items": [
+        "Original English command map Ctrl+F formation toggle added through binary protocol and simulation; existing command identifiers retained",
+        "Captured offsets persist across formation moves and unlock through the toggle; owner filtering and formation state hashing included",
+        "Ground and aircraft move targets use original four-cell margin plus aircraft clearance",
+        "Locked formations use slowest healthy member speed; severely damaged members do not reduce the whole group speed",
+        "Ground movement now honors original SpeedDamaged, AccelerationDamaged and TurnRateDamaged at the REALLYDAMAGED threshold"
+      ]
+    },
+    {
+      "area": "team-color geometry regression",
+      "items": [
+        "Geometry now reads recoloring eligibility from the same WeakMap metadata as material variants",
+        "Shipped USA dozer model regression checks actual model construction and subsequent color changes",
+        "Production browser confirmed Gold command-center trim, flag and dozer markings instead of default red"
+      ]
+    },
+    {
+      "area": "linear animated textures",
+      "items": [
+        "Matched original WW3D mapper.cpp negative UVOffsetDeltaPerMS, starting U/V offsets, scales, ClampFix and mapper creation time. Mapping runs in original D3D UV coordinates before returning to the renderer flipped V.",
+        "Mapper argument parser accepts original boolean settings and exponential numeric values.",
+        "ABWarFact_A7 conveyor model renders in isolated browser with no captured shader errors; all 147 tests, typecheck and production build pass."
+      ]
+    },
+    {
+      "area": "EMP sphere texture animation and environment mapping",
+      "items": [
+        "GridTextureMapper mode 7 implemented from original mapper.cpp, preserving translation-only atlas coordinates, integer millisecond cadence, reverse/paused FPS and frame offset. Shipped EXEMPSphere has two materials and four atlas frames at 33 ms per frame.",
+        "Environment reflection scale corrected from 0.25 to original 0.5; V converted to renderer coordinates.",
+        "Model viewer now advances shared texture animation time. Isolated browser EMP sphere displays changing lightning frames. A viewer startup dt error introduced during this edit was corrected before verification.",
+        "Audit of all shipped W3D assets: mapper modes 1, 4 and 7 now supported; zero materials use the currently unsupported detail stages or secondary specular gradient."
+      ]
+    },
+    {
+      "area": "animation loop and completion timing",
+      "items": [
+        "Original animobj.cpp wraps loops and clamps one-shots at NumFrames - 1. Removed the extra frame interval from Three clips; single-frame animations remain static with a safe positive repeat duration.",
+        "Kept the distinct NumFrames / FPS natural duration used by W3DModelDraw for distance-driven playback multipliers.",
+        "Corrected airport tests that previously assumed NumFrames / FPS loop duration. Both original airports pass visibility playback at 30/60/144 Hz and one-shot final-frame checks; 148 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "animation state start frames",
+      "items": [
+        "RANDOMSTART now samples inclusive integer frames rather than continuous time.",
+        "MAINTAIN_FRAME_ACROSS_STATES now truncates the original new-frame-count mapping; clamps the original negative frame edge at zero.",
+        "Airport asset tests cover first/final/random start and maintained transition frame indices. Original hrawanim.cpp confirms visibility uses truncated integer frames."
+      ]
+    },
+    {
+      "area": "pristine firing bone data",
+      "items": [
+        "Bone baking now samples the first state animation instead of the unanimated bind pose, respecting PRISTINE_BONE_POS_IN_FINAL_FRAME.",
+        "Weapon slots independently resolve firing draw conditions and launch-bone overrides through the runtime state parser. Regenerated 16 infantry templates; rifle and flashbang origins no longer share the Ranger sideways bind pose.",
+        "Independent Three model/animation evaluation matches both baked Ranger firing positions; regeneration deterministic. 149 tests, typecheck, build and diff checks pass."
+      ]
+    },
+    {
+      "area": "nuclear silo launch origin",
+      "items": [
+        "Included MissileLauncherBuildingUpdate sources in baked launch-bone data even without a WeaponSet. Uses DOOR_1_WAITING_OPEN final animation frame.",
+        "Neutron missile spawn now uses rotated RockPos01 plus source elevation, replacing silo center and fixed ground +10. Original NeutronMissileUpdate::doLaunch uses this attachment transform.",
+        "Independent Three final-frame bone check and rotated/elevated simulation spawn regression pass. 151 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "nuclear silo open-door sound",
+      "items": [
+        "Connected MissileLauncherBuildingUpdate DoorOpenIdleAudio to the sound director. Steam hiss starts once while open, stops on launch/closure/destruction, and does not start for unseen silos.",
+        "Lifecycle regression uses the shipped BuildingNeutronMissileHiss name. 152 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "non-aircraft ambient audio",
+      "items": [
+        "Restored original SoundAmbient events for poison/radiation fields, firestorms, Angry Mob and incoming projectiles; formerly filtered out by the aircraft-only audio path.",
+        "Projectile and object IDs have separate audio identity; permanent loops restart when eligible, one-shot whistles do not repeat. Loops stop on removal. Fog eligibility follows original audio flags; non-shrouded toxic-pool audio remains audible.",
+        "Shipped-definition regression verifies toxic field loop and Inferno shell whistle, lifecycle cleanup and one-shot completion. 153 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "silo door animation timing",
+      "items": [
+        "Opening state records original readyFrame -1 timeout and next open state; removed legacy +1 frame clock offset.",
+        "Logic-assigned state durations now reach Drawable playback, using original ceil-to-millisecond duration and natural frame-count multiplier. Timed closing/waiting animations scale as well.",
+        "Independent model-pose comparison validates accelerated platform animation; simulation deadline regression passes. 155 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "airport visibility decoder verification",
+      "items": [
+        "Read original BIT_CHANNEL raw bytes and compared BitChannelClass::Load_W3D/Get_Bit source. Both files encode off at20, on40, off60; China returns on80.",
+        "Added literal frame-count/channel-count/transition expectations independent of parseW3D output: China91 frames/2 tracks, USA80 frames/1 track at30 FPS. Seven focused animation checks pass. This is evidence that decoding is correct, not a claimed flicker fix."
+      ]
+    },
+    {
+      "area": "original raw versus compressed animation sampling",
+      "items": [
+        "Animatable3DObjClass::Anim_Update dispatches raw animations to HTreeClass raw overload. That path uses WWMath::Float_To_Long with original game x86 nearest rounding, not generic HAnim interpolated accessors.",
+        "Preserved raw-format metadata in W3D parser. Raw transforms and visibility now use nearest-frame discrete tracks; compressed transforms retain interpolation. This supersedes earlier generic Get_Visibility-based floor sampling assumptions.",
+        "156 regressions, typecheck and production build pass. Isolated China airport viewer reports 14 tracks/3.00s/18 meshes and no captured errors or warnings. Full original-game video comparison still not performed."
+      ]
+    },
+    {
+      "area": "airport live-world verification",
+      "items": [
+        "Added isolated development-only Inspect airports scene using actual Game/WorldView updates and both powered airports; texture animation clock now advances in this harness.",
+        "Browser at frame940 measured25 USA transitions (0.63\u20130.67s) and22 transitions on each China light (0.67\u20131.00s), matching original frame patterns. No captured errors/warnings. Flat-ground scene does not prove full-match terrain/fog behavior.",
+        "Typecheck and diff check pass; original-input verifier still3649 checked/0 mismatches."
+      ]
+    },
+    {
+      "area": "lobby draft loss during room-list updates",
+      "items": [
+        "Preserve commander/game-name drafts, selected map and input caret when rebuilding browser lobby. Save commander on input and send it before create/join.",
+        "Browser verified Parity Draft persisted through create form and appeared as the actual room player; chosen game title also persisted. No captured errors. Typecheck/build pass."
+      ]
+    },
+    {
+      "area": "airfield repair cadence and poison cure",
+      "items": [
+        "Replaced per-frame direct aircraft health increments with ParkingPlaceBehavior six-frame repair pulses. Patient membership changes reset the next pulse, and departure removes the aircraft.",
+        "Repair now uses the shared healing routine, including poison cure. Regression covers pulse spacing, cure, and departure.",
+        "Checked MissileLauncherBuildingUpdate against UpdateModule disabled mask: door updates pause while disabled. Checked JetOrHeliReloadAmmoState and Weapon::setClipPercentFull: existing proportional floor-based reload matches these source calculations."
+      ]
+    },
+    {
+      "area": "airfield and mine capture ownership",
+      "items": [
+        "Object::defect and ParkingPlaceBehavior::defectAllParkedUnits comparison exposed missing aircraft and mine ownership propagation. Capturing an airfield now transfers parked and landing/takeoff aircraft.",
+        "Freely airborne reserved aircraft keep their owner and release their old parking/runway reservation and producer association. Attached mines change owner immediately without resetting their regeneration or remaining charges; unrelated mines are unaffected.",
+        "Three regression scenarios cover parked, landing and freely airborne aircraft plus attached and unrelated mines. Full suite 160 tests passes."
+      ]
+    },
+    {
+      "area": "aircraft reassignment and captured mine rendering",
+      "items": [
+        "Checked JetAIUpdate takeoff/landing flag setters against web runway phases; current capture/death classification matches those phases.",
+        "adoptAirfield now updates the aircraft producer alongside its jet airfield reference, matching original setProducer. Extended capture regression verifies an airborne displaced Raptor finds a replacement airfield and updates both references.",
+        "Captured mines now emit ownership-change events so WorldView rebuilds their team-colored drawables. Regression asserts the event."
+      ]
+    },
+    {
+      "area": "mine capture and detector browser verification",
+      "items": [
+        "Controlled current-build WorldView/FogOfWar scene: owned ChinaStandardMine roots render3/3; enemy capture changes roots to0/3 and removes their glow; recapture restores3/3. Screenshots confirm building house color changes.",
+        "Adding a friendly USA dozer in detection range reveals3/3 enemy mines; moving it away returns0/3 with no residual mine glow. No captured warnings/errors.",
+        "This scene reveals terrain while retaining production stealth rules; full multiplayer fog, selection and radar integration still require whole-match verification."
+      ]
+    },
+    {
+      "area": "generic sound shroud filtering",
+      "items": [
+        "Generic sound events (including HumveeEnter/Exit) previously bypassed fog filtering. Added original GameSounds.cpp SoundManager::canPlayNow rule for WORLD+SHROUDED sounds, preserving GLOBAL and critical-priority exceptions.",
+        "Original soundeffects.ini marks HumveeEnter and HumveeExit world shrouded everyone. Regression verifies hidden/visible events and global/critical exceptions;161 tests, typecheck and build pass."
+      ]
+    },
+    {
+      "area": "audible critical effects through fog",
+      "items": [
+        "Factored original GameSounds.cpp shroud rule into canHear for generic events, special-power target sounds and FX sound nuggets. Original AirRaidSiren/ExplosionNeutron are critical world events and must remain audible through fog.",
+        "Hidden generic FX events and impact FX now process sound nuggets only; particle, light, tracer, scorch and shake nuggets remain suppressed. Nested bone FX retain soundOnly.",
+        "Added shipped ExplosionNeutron/HumveeEnter audio test and hidden-FX visual suppression test.163 tests pass; production build passed; missing FxContextLike soundOnly typing corrected and typecheck passed."
+      ]
+    },
+    {
+      "area": "consistent source-defined sound eligibility",
+      "items": [
+        "Weapon fire, SoundDie, construction starts, train starts, aircraft wheel/afterburner and ambient paths now use original event SHROUDED/GLOBAL/critical flags instead of inconsistent unconditional or blanket fog checks.",
+        "Original soundeffects.ini ToxicPoolAmbientLoop Type=world everyone is intentionally not shroud-filtered. Replaced the earlier incorrect test expectation of silence in fog; silo hiss and Inferno whistle retain original shroud flags.",
+        "163 tests, typecheck and production build pass. Remaining audible browser and hidden object-specific FX verification is not claimed complete."
+      ]
+    },
+    {
+      "area": "camera-relative microphone and zoom audio",
+      "items": [
+        "Original GameAudio.cpp AudioManager::update places microphone along ground-to-camera vector, capped by desired50 height and33.3% travel; web previously added50 only on Z. Implemented original placement and passed actual camera position from game client.",
+        "Parsed original ZoomMinDistance130, ZoomMaxDistance425 and ZoomSoundVolumePercentageAmount20%; applies only to positional sound gain and refreshes active sound spatial gain as zoom changes.",
+        "Removed duplicate fixed-height offset in distance calculations. Dev audio viewer explicitly uses its intended50-high listener.165 tests pass including terrain elevation and zoom thresholds; build and typecheck pass.",
+        "MinVolume is parsed by original but no playback use found in source audit; did not invent a minimum-volume floor."
+      ]
+    },
+    {
+      "area": "audio admission and gain consistency",
+      "items": [
+        "Found and removed remaining duplicate microphone-height addition in AudioSystem.start range culling. Admission and PlayingSound attenuation share the same world-space audioDistance helper.",
+        "Numerical playback-path regression verifies distance attenuation, exclusive MaxRange, global range selection, zoom gain, and2D relative-volume adjustment.166 tests, typecheck and production build pass.",
+        "Wider original-source search found Relative2DVolume applied in OptionsMenu.cpp1213\u20131242; retained current adjustment. Earlier suspicion from searching only the audio subsystem was incomplete."
+      ]
+    },
+    {
+      "area": "aircraft minimum-range attack approach and continuous aiming",
+      "items": [
+        "Reproduced live Raptor circling a visible China dozer without firing; added regression starting airborne at offsets 0/30/70/120 rather than only attacking from parking.",
+        "Restored Weapon::computeApproachTarget minimum-range escape to midpoint of min/max range plus object radii, favoring the forward side and clipping one pathfinding cell inside terrain extent. Persist approach until its flight leg completes; clear on new orders and include in state hash.",
+        "Restored AIAttackAimAtTargetState POSITION_EXPLICIT locomotion so passing a flight-path endpoint cannot freeze aiming aircraft.",
+        "Original references: Weapon.cpp computeApproachTarget/clipToTerrainExtent; AIUpdate.cpp computeAttackPath and POSITION_EXPLICIT; AIStates.cpp AIAttackAimAtTargetState.",
+        "Final verification after terrain-clamp addition: all 168 tests passed, TypeScript typecheck passed, production build passed (main-BIR_CMNA.js). Live replay used preceding build main-ClgFFt23.js; the only subsequent gameplay change clamps approach coordinates at map edges.",
+        "Both isolated production clients recovered their match after reload. Replayed commands in repaired build left a scorch mark where China dozer previously stood; source and simulation establish firing/rearm, live screenshot confirms dozer disappearance. Exhaustive aircraft/faction/terrain parity remains unproven."
+      ]
+    },
+    {
+      "area": "aircraft regression coverage and owner-scoped audio",
+      "items": [
+        "Expanded close-range attack regression to Raptor, MiG, Aurora and Stealth Fighter at four initial offsets; all sixteen cases fire. Production prerequisites explicitly supplied for Aurora and Stealth Fighter.",
+        "Original GameAudio.cpp shouldPlayLocally uses EVERYONE then PLAYER/ALLIES/ENEMIES precedence. Applied known-owner audience filtering to weapon fire, death, construction/training loops, jet sounds, ambient sources, special-power location sounds and crate pickups.",
+        "Generic simulation sound events now retain owner for deploy, transport and hijack sounds. Rail helper accepts optional owner. Original world shrouded player crate money/salvage events now play only for their owner; regression covers visible enemy, own visible and own hidden pickups.",
+        "All 172 tests, typecheck and production build passed (main-CC9xqL_P.js). No new audible browser verification this turn.",
+        "Still open: FX sound callbacks without owner context, special-power non-positional InitiateSound audience, and ejection/burning paths require follow-up. Unknown-owner canHear paths still preserve prior behavior; this is not a claim of complete audio parity."
+      ]
+    },
+    {
+      "area": "special-power and ejection audio routing",
+      "items": [
+        "Original SpecialPowerModule.cpp initiation binds InitiateSound to the source object and target sound to the requested location with owning player. Power events now preserve source coordinates; SoundDirector positions initiation there and applies original audience/shroud flags.",
+        "markTriggered previously emitted no power event for unit abilities and CIA intelligence; it now emits one at successful trigger alongside recharge/view creation. Regression confirms event source/target positions.",
+        "Pilot ejection voice now follows its original event audience/shroud flags, rather than a hardcoded own/visible gate; SoundEject follows its own flags as in EjectPilotDie.cpp.",
+        "Tests cover enemy CIA silence, own CIA source position, global enemy SCUD source audio and spy satellite target position. All 174 tests, typecheck and production build passed; supplementary target-position assertion also passed all seven SoundDirector tests afterward. Bundle main-BJ1AKcCV.js.",
+        "Full audible browser comparison and owner propagation through FX remain open. FlammableUpdate source sound creation inspected; burning-loop visibility lifecycle still requires follow-up."
+      ]
+    },
+    {
+      "area": "burning sound policy and FX ownership source audit",
+      "items": [
+        "FlammableUpdate::startBurningSound creates an object-associated audio event. Burning loop lifecycle now uses common event-specific audience/shroud eligibility rather than separate object-concealment/visibility checks.",
+        "Regression uses a shipped flammable object and GenericFireMediumLoop: hidden start suppressed, visible starts once, hidden stops, visible restarts, smoldering stops. All 175 tests, typecheck and build passed (main-DBFTlbUD.js).",
+        "FXList.cpp SoundFXNugget::doFXObj sets owning player, while doFXPos deliberately does not. Existing FX context does not distinguish these; further repair must preserve that distinction instead of attaching ownership to every positional effect. No FX routing edit yet; no audible browser verification this turn."
+      ]
+    },
+    {
+      "area": "object versus positional FX audio ownership",
+      "items": [
+        "FxContext/FxApi and SoundDirector callback now carry optional original object ownership. Known doFXObj routes updated: direct DeathFX/InstantDeath, slow-death phases, neutron launch/ignition, tech-building pulse, tree topple/bounce and garrison-hit FX.",
+        "SoundFXNugget doFXPos lacks an owning player; player-only positional FX are suppressed, retaining original UI/no-owner exception. Object-owned FX use audience filtering. FXListAtBonePos deliberately clears owner for nested positional calls, matching FXList.cpp line 750.",
+        "Tests confirm direct versus bone-nested ownership and player-only FX suppression for missing/enemy owners, with own-owner playback. Supplementary audio rules are loaded in test because SalvageUpgrade is absent from core rules.",
+        "All 177 tests, typecheck and production build pass (main-BoJRy72s.js). Broader doFXObj callsite coverage (aircraft remnants, car bombs, crate effects, other pulses) and audible browser comparison remain open; no complete parity claim."
+      ]
+    },
+    {
+      "area": "remaining known object FX ownership routes",
+      "items": [
+        "Retained owner on jet initial/ground/crash phases, helicopter crash phases, structure topple start/delay/angle/done, car-bomb conversion, battle-bus phases and propaganda pulses. Source references: JetSlowDeathBehavior, HelicopterSlowDeathUpdate, StructureToppleUpdate, ConvertToCarBombCrateCollide, BattleBusSlowDeathBehavior, PropagandaTowerBehavior.",
+        "Verified StructureCollapseUpdate and MissileLauncherBuildingUpdate use doFXPos; deliberately left those contexts position-only. Crate ExecuteFX exists in engine but no shipped object definitions were found using ExecuteFX, so no speculative crate extension added.",
+        "All 177 tests, typecheck and production build pass (main-DjBxTTmd.js). These checks establish routing/type consistency; direct audible comparison and broader gameplay/visual parity remain unproven."
+      ]
+    }
+  ],
+  "online_audit": [
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/55",
+      "status": "fixed",
+      "change": "Smaller hazard fields cannot clean larger fields; dedicated cleanup unchanged."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/82",
+      "status": "regression_test_passes",
+      "case": "Battle Bus can unload after becoming a hulk."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/202",
+      "status": "regression_test_passes",
+      "case": "Chat controls stripped; renderer uses textContent; beacon data does not accept arbitrary text."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/2792",
+      "status": "regression_test_passes",
+      "case": "Rebuilt Internet Center waits its interval before Satellite Hack Two."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGameCode/discussions/339",
+      "status": "fixed_direct_weapon_bypass",
+      "case": "SCUD launcher cannot be invoked via direct player weapon commands."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/648",
+      "status": "regression_test_passes",
+      "case": "Scrap survives scaffold placement and explosions and remains collectible by eligible GLA units."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/655",
+      "status": "intentional_behavior_preserved",
+      "case": "Aurora attack-run protection is a disputed balance/design issue, not a confirmed implementation defect; no balance changes applied."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/2846",
+      "status": "regression_test_passes_in_current_scope",
+      "case": "Vanilla Listening Outpost survivors attack after destruction during unloading. General variants remain excluded."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/56",
+      "status": "fixed_minimally",
+      "case": "Ground salvage guns cannot deal less DPS than the unsalvaged gun under the same veterancy/support bonuses. Original shot intervals and air guns retained; upstream PR 1055 broad balance redistribution not adopted."
+    }
+  ],
+  "open": [
+    {
+      "area": "airport light flicker",
+      "evidence": "Raw original BIT_CHANNEL bytes verified independently. Corrected original NumFrames-1 loop and raw HTree nearest-frame sampling. Both airports pass full Drawable visibility checks at30/60/144Hz; isolated China airport browser renders without captured errors. These source-backed corrections are not yet proof that the reported excess flicker is resolved in the full game."
+    },
+    {
+      "area": "full visual and behavior parity",
+      "evidence": "No exhaustive frame-by-frame original-game comparison has been completed. Passing source-input and regression tests does not establish 100% parity."
+    },
+    {
+      "area": "30 Hz integration validation",
+      "evidence": "113 regressions and typecheck pass. Two production clients advanced beyond 3000 ticks and completed a reactor build without visible desync or captured errors; observed rendering approximately 104\u2013120 FPS. This is not a full-match performance proof."
+    },
+    {
+      "area": "remaining locomotor fields",
+      "evidence": "Reverse movement, wheel suspension, pivot offset, columns, gathering, explicit formations, move-target margins and damaged ground limits implemented. Exhaustive terrain/path/formation comparison and rendered multiplayer verification of the latest changes remain open."
+    }
+  ],
+  "last_validation": {
+    "date": "2026-09-30",
+    "tests_passed": 166,
+    "typecheck": "passed",
+    "build": "passed",
+    "original_rules_checked": 3649,
+    "original_rule_mismatches": 0,
+    "browser": "Earlier isolated production match ran past 3000 ticks and completed a reactor without captured errors. Scenery harness verified ignition, fire spread, burned/toppled palms, reversing dozer and driving supply truck. Latest targeting/group changes have targeted simulation checks; new browser match pending. Latest isolated scenery scene verified three infantry reaching column destinations and clean shadow compositing after the alpha fix; no captured errors. Independent decal rendering verified in the isolated scenery browser scene. Latest rebuilt production USA/China clients on port 8080 advanced beyond 2300 ticks without captured error logs. Gold team markings visually verified. Two Pathfinder TOE0 sub-object warnings match dangling references in the original W3D file: neither referenced toe object exists among its meshes/boxes. Full-match and two-unit Ctrl+F verification remain incomplete. Latest isolated WorldView airport scene measured original light transition intervals without captured errors; full-match comparison remains open. Fresh isolated8089 China/USA match advanced past700 ticks with no captured host errors, but tabs became unavailable before construction completed. Rebuilt lobby verified chosen commander and room names. Current-build isolated scene tab22 renders both airports without captured warnings/errors; frame476 reports light intervals0.65\u20130.67s USA and0.66\u20131.00s China. This does not verify full-match fidelity or the latest aircraft capture rendering. Mine capture integration scene added but not visually verified: existing tab22 remains listed, while reload/AX/log observations time out. Dev server HTTP200 and TypeScript check pass. Browser recovered via fresh tab23 after inventory confirmed22 gone. Mine capture/recapture and detector-near/away rendered visibility transitions3/3\u21920/3\u21923/3 and0/3\u21923/3\u21920/3 confirmed, with matching screenshots and no captured warnings/errors. Fresh production build CX0AllJ9 on isolated8089: USA/China tabs24/25 advanced past10300 ticks. Normal UI completed USA reactor, supply center, resource-gathering Chinook and airfield. Raptor production completed and parked aircraft visually verified; move command issued and aircraft left parking spot, but full airborne/return sequence not yet observed. No captured runtime errors on either client. Only host startup warnings are previously traced original Pathfinder TOE0 references. Observed render rate alternated30\u2013120FPS; no performance parity claim. Retained production match reached14900+ ticks: Raptor visible airborne on longer movement route at14128, returned to its airfield parking space by14928. Earlier short-flight departure/return also observed. Both clients have no captured runtime errors. Render-rate observations include4FPS after inactivity,120FPS after interaction and30FPS later; environment throttling versus game workload not isolated."
+  },
+  "online_review_extra": [
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/176",
+      "status": "design_change_not_applied",
+      "case": "Unused Voice.ini lines are a design investigation, not evidence of missing original behavior."
+    },
+    {
+      "url": "https://github.com/TheSuperHackers/GeneralsGamePatch/issues/2568",
+      "status": "reproduction_unavailable",
+      "case": "Report describes infantry standing on Overlords; exact reproduction is in private Discord notes. No claim of exhaustive reproduction or fix."
+    }
+  ],
+  "next_work": [
+    "Retained matchHost24/matchPeer25 still live on8089, USA Raptor selected and parked after longer flight at14928ticks. Takeoff/airborne/return visually observed. Next verify combat/reload/transport audio and faction-specific behavior in this same controlled match. Performance cause and whole-match completion still open.",
+    "LIVE controlled production match retained: tab24 matchHost localhost8089 USA; tab25 matchPeer127.0.0.1:8089 China. Room Production parity verification, initial cash50000. USA reactor/supply center/airfield complete, Chinook harvesting, Raptor selected and ordered to move; view centered near airport after minimap click135,895 and scroll-up. Last screenshot10340ticks aircraft left parking but out of view; verify flight/return next. Reobserve viewport (changed1280x720 to1135x973) before coordinate actions. Mark both tabs handoff each turn; do not replace this match without checking availability.",
+    "Audio listener, zoom and range admission source-backed and tested; Relative2DVolume question resolved by original OptionsMenu.cpp. Audible in-browser validation and remaining hidden object/death FX review still open; full parity unproven.",
+    "Most direct sound eligibility branches now share source audio flags. Review remaining ejection/crate/burning branches and full-game audible behavior; generic/impact FX sound-only route is covered, hidden death/object-specific FX routes still need audit.",
+    "Continue audio parity across remaining SoundDirector branches and hidden object-specific/death FX routes; generic/impact FX and power target audio now honor original shroud flags. End-to-end audible browser validation remains outstanding.",
+    "Continue original sound visibility audit: generic events now honor original shroud flags and global/critical exceptions. Other SoundDirector event branches currently use broad seen checks and need comparison against the same original rule; audible transport browser verification remains open.",
+    "Retained tab23 (mineCheckTab) contains verified mine capture/detection scene. Mine visual transition check now passed; continue broader multiplayer and capture/aircraft rendering checks. Previous tab22 timeout is resolved, not an active blocker.",
+    "New dev-only mine capture controls in scenery-viewer: Inspect mine capture creates three owned mines linked to a China Barracks, Capture mine building toggles ownership through Game.capture and forwards events to WorldView. FogOfWar is attached with terrain fog disabled while preserving stealth. Status reports actual rendered root visibility. Typecheck passed; browser verification pending because tab22 repeatedly timed out on focus-emulation observation. Tab inventory still lists22 and HTTP5180 returns200; do not infer process termination or a visual pass.",
+    "Retained current-build isolated scenery tab22 (parityScene) for continued browser verification; mark again each turn if needed. Aircraft reassignment and mine capture events fixed; capture renderer integration and full multiplayer match remain to verify.",
+    "Airfield/mine capture propagation repaired and simulation-tested. Continue browser integration and exact takeoff/landing phase classification against original flags; capture visuals/audio and whole-match validation remain open.",
+    "Continue aircraft docking/healing integration: six-frame repair and poison cure regression passes; compare exact registration ordering around landing/takeoff and multiple arrivals. Original silo disabled scheduler and ammo refill calculations checked; full rendered launch remains open.",
+    "Isolated server8089 session99497 serves current dist; server only relays lockstep, clients simulate. Fresh match tabs19/20 disappeared during verification; do not claim construction completed. Lobby draft bug fixed and verified in disposable tab21. Continue multiplayer verification in new retained tabs, re-observe any existing sessions.",
+    "Retained tab18 localhost:5180/scenery-viewer.html shows powered airport timing diagnostics. Re-observe before interaction. Next add representative Tournament Desert terrain/fog or run refreshed isolated multiplayer with current server source; do not overwrite user active matches.",
+    "Continue full-game airport rendering comparison following raw nearest-frame correction. Isolated model viewer tab17 is disposable; no visual corruption seen in screenshot. Raw sampling does not reproduce exact x86 ties-to-even at exact half-frame boundaries; assess whether relevant.",
+    "Silo opening deadlines and logic-assigned animation duration implemented. Still compare power interruption behavior and rendered complete launch sequence. Non-aircraft object/projectile ambient audio needs audible browser verification.",
+    "Continue aircraft/transport and visual audit. Nuclear silo launch origin fixed; source door timing should still be compared end-to-end. Static launch-bone data does not yet cover every upgraded/conditional firing pose.",
+    "Continue airport light discrepancy investigation beyond visibility timing. EMP atlas and linear mapper fixed; environment factor corrected. Verify renderer source and full visual behavior, not only model visibility-channel tests.",
+    "Retained isolated production tabs 13 (localhost:8080) and 14 (127.0.0.1:8080) contain an active match. Re-observe before interaction; commands/construction appeared that were not issued by this verification sequence, so avoid overriding ongoing user activity.",
+    "Continue two-unit formation verification in a separate controlled scene or idle isolated match.",
+    "Continue source audit of formation offsets near map boundaries, aircraft/transport behavior and visual parity; airport excess flicker remains unconfirmed."
+  ]
+}

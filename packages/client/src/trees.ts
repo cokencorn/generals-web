@@ -31,6 +31,7 @@ interface Tree {
   drawable: Drawable;
   /** Breeze sway (W3DTreeDraw / SwayClientUpdate); ToppleUpdate props (lamp posts) don't sway. */
   sways: boolean;
+  driven: boolean;
   base: THREE.Vector3;
   yaw: number;
   swayType: number;
@@ -96,7 +97,7 @@ export class TreeSystem {
    * Registers a prop drawn by W3DTreeDraw, swaying via SwayClientUpdate, or toppling via
    * ToppleUpdate; returns whether it was taken (its transform will animate).
    */
-  add(drawable: Drawable, t: ThingTemplate): boolean {
+  add(drawable: Drawable, t: ThingTemplate, driven = false): boolean {
     const draw = t.block.blocks('Draw').find((d) => /^W3DTreeDraw/i.test(d.value));
     const topple = t.block.modules('ToppleUpdate')[0];
     const sways = draw !== undefined || t.block.modules('SwayClientUpdate').length > 0;
@@ -105,6 +106,7 @@ export class TreeSystem {
     root.matrixAutoUpdate = false;
     this.trees.push({
       drawable,
+      driven,
       base: root.position.clone(),
       yaw: root.rotation.z,
       swayType: Math.floor(Math.random() * SWAY_TYPES),
@@ -120,6 +122,26 @@ export class TreeSystem {
       sinkLeft: 0,
     });
     return true;
+  }
+
+  sync(drawable: Drawable, state: { dirX: number; dirY: number; angle: number; down: boolean; yaw?: number } | undefined): void {
+    const tree = this.trees.find((t) => t.drawable === drawable);
+    if (!tree || !state) return;
+    tree.dirX = state.dirX;
+    tree.dirY = state.dirY;
+    tree.angle = state.angle;
+    if (state.yaw !== undefined) tree.yaw = state.yaw;
+    tree.state = state.down ? 'down' : 'falling';
+  }
+
+  remove(drawable: Drawable): void {
+    const index = this.trees.findIndex((t) => t.drawable === drawable);
+    if (index < 0) return;
+    this.apply();
+    this.trees.splice(index, 1);
+    // Preserve the last toppled pose for SlowDeathBehavior's sinking remnant.
+    drawable.root.matrix.decompose(drawable.root.position, drawable.root.quaternion, drawable.root.scale);
+    drawable.root.matrixAutoUpdate = true;
   }
 
   update(dt: number, crushers: Array<{ x: number; y: number; radius: number }>): void {
@@ -138,7 +160,7 @@ export class TreeSystem {
     for (const c of crushers) {
       const reach = c.radius + TREE_RADIUS_APPROX;
       for (const t of this.trees) {
-        if (t.state !== 'upright' || !t.data.doTopple) continue;
+        if (t.driven || t.state !== 'upright' || !t.data.doTopple) continue;
         const dx = t.base.x - c.x;
         const dy = t.base.y - c.y;
         if (dx * dx + dy * dy < reach * reach) this.startTopple(t, dx, dy);
@@ -146,6 +168,7 @@ export class TreeSystem {
     }
     for (let i = this.trees.length - 1; i >= 0; i--) {
       const t = this.trees[i]!;
+      if (t.driven) continue;
       if (t.state === 'falling') this.fall(t);
       else if (t.state === 'down' && t.data.killWhenToppled) {
         t.base.z -= t.data.sinkDistance / t.data.sinkFrames;

@@ -1,18 +1,22 @@
 import { Rules, RuleBlock, parseCoord, parseNumber } from './rules.ts';
 
-/** Simulation rate. The original ran logic at 30 Hz; 15 Hz halves CPU and the client interpolates. */
-export const SIM_HZ = 15;
+/** Original engine logic rate. Fast weapons require individual 30 Hz ticks. */
+export const SIM_HZ = 30;
+/** Engine-frame units advanced by one simulation tick. */
+export const ENGINE_FRAMES_PER_TICK = 30 / SIM_HZ;
 export const FRAME_SECONDS = 1 / SIM_HZ;
 
 /** Milliseconds → whole simulation frames (at least 1 when positive). */
 export function msToFrames(ms: number): number {
-  return ms > 0 ? Math.max(1, Math.round((ms / 1000) * SIM_HZ)) : 0;
+  return ms > 0 ? Math.max(1, Math.ceil((ms / 1000) * SIM_HZ)) : 0;
 }
 
 export interface WeaponTemplate {
   name: string;
   damage: number;
   radius: number;
+  /** RadiusDamageAffects: relationship filters and SELF / NOT_SIMILAR / NOT_AIRBORNE. */
+  radiusAffects: Set<string>;
   /** Outer splash ring: SecondaryDamage out to SecondaryDamageRadius. */
   /** ScatterRadius (+ ScatterRadiusVsInfantry vs infantry): shots land at a random point that far off. */
   scatterRadius: number;
@@ -39,9 +43,13 @@ export interface WeaponTemplate {
   range: number;
   minRange: number;
   damageType: string;
+  damageStatus: string | undefined;
   /** Units per second; Infinity for instant-hit weapons. */
   speed: number;
   delayFrames: number;
+  delayMaxFrames?: number;
+  /** Initial suppression of weapon FX after the weapon is created. */
+  suspendFxFrames?: number;
   clipSize: number;
   /** ShowsAmmoPips: the clip is shown as pips next to the health bar. */
   showsAmmoPips: boolean;
@@ -49,7 +57,14 @@ export interface WeaponTemplate {
   /** AutoReloadsClip: YES (reload in the field), NO, or RETURN_TO_BASE (jets rearm at the airfield). */
   autoReload: 'YES' | 'NO' | 'RETURN_TO_BASE';
   antiGround: boolean;
+  antiMine: boolean;
+  continueAttackRange: number;
   antiAir: boolean;
+  antiAirInfantry?: boolean;
+  antiParachute?: boolean;
+  antiSmallMissile?: boolean;
+  antiBallisticMissile?: boolean;
+  antiProjectile?: boolean;
   projectile: string | undefined;
   fireFx: string | undefined;
   detonationFx: string | undefined;
@@ -124,6 +139,7 @@ export interface LocomotorTemplate {
   airborneTargetingHeight: number;
   /** Wheeled vehicles slow to max(MinTurnSpeed, Speed/4) while turning (they can't pivot). */
   minTurnSpeed: number;
+  canMoveBackwards?: boolean;
   /** Raw INI block (visual attitude parameters for the client). */
   block: RuleBlock;
 }
@@ -157,6 +173,7 @@ export type ProjectileFlight =
       useWeaponSpeed: boolean;
       detonateOnNoFuel: boolean;
       killSelfDelay: number;
+      jamScatter?: number;
     };
 
 /** JetAIUpdate: runway aircraft (and Comanche-style helicopters) that live at an airfield. */
@@ -257,6 +274,10 @@ export interface ContainerTemplate {
    */
   kind: 'transport' | 'garrison' | 'tunnel' | 'heal';
   slots: number;
+  /** TransportContain exit spacing, in original 30 Hz engine frames. */
+  exitDelay?: number;
+  enterSound?: string;
+  exitSound?: string;
   allowKinds: string[];
   forbidKinds: string[];
   passengersFire: boolean;
@@ -341,7 +362,10 @@ export interface SpecialPowerTemplate {
   /** Shared across all of the player's sources (general's powers). */
   shared: boolean;
   shortcut: boolean;
+  publicTimer: boolean;
   radiusCursor: number;
+  viewRange?: number;
+  viewFrames?: number;
 }
 
 /** A behaviour module that executes a special power (`SpecialPowerTemplate = X`). */
@@ -425,7 +449,7 @@ export interface SlowDeathTemplate {
 
 /** Death modules with logic effects (the client plays FXListDie and debris itself). */
 export interface DieTemplates {
-  createObject: Array<{ mux: DieMux; ocl: string }>;
+  createObject: Array<{ mux: DieMux; ocl: string; transferHealth: boolean }>;
   ejectPilot: Array<{ mux: DieMux; air: string | undefined; ground: string | undefined }>;
   crates: Array<{ mux: DieMux; crates: string[] }>;
   rebuildHole: { mux: DieMux; hole: string; maxHealth: number } | undefined;
@@ -506,7 +530,11 @@ export interface ThingTemplate {
   buildCost: number;
   buildFrames: number;
   maxHealth: number;
+  subdual: { cap: number; healFrames: number; healAmount: number } | undefined;
   immortal: boolean;
+  highlander: boolean;
+  treeTopple?: { velocity: number; acceleration: number; bounce: number; kill: boolean; stump?: string; fx?: string; bounceFx?: string };
+  collideWeapon?: { weapon: WeaponTemplate; requiresFlame: boolean };
   armor: Map<string, number>;
   primary: WeaponTemplate | undefined;
   secondary: WeaponTemplate | undefined;
@@ -531,6 +559,8 @@ export interface ThingTemplate {
   isUnit: boolean;
   isDozer: boolean;
   gatherer: GathererTemplate | undefined;
+  /** ChinookAIUpdate passenger flight and rappel parameters. */
+  chinook: { ropes: number; delayMin: number; delayMax: number; rappelSpeed: number; minDropHeight: number } | undefined;
   supplyBoxes: number;
   /** SupplyWarehouseDockUpdate DeleteWhenEmpty: the pile vanishes with its last box. */
   deleteWhenEmpty: boolean;
@@ -592,9 +622,12 @@ export interface ThingTemplate {
   exitRally: { x: number; y: number };
   hasTurret: boolean;
   turretTurnRate: number;
+  turretElevation: { enabled: boolean; rate: number; natural: number; fire: number; minimum: number; ground: number };
   /** TurretAI idle behaviour: RecenterTime hold, and optional idle scanning (angles in radians). */
   turretIdle: { recenterFrames: number; scan: { minAngle: number; maxAngle: number; minFrames: number; maxFrames: number } | undefined };
   autoAcquire: boolean;
+  autoAcquireStealthed?: boolean;
+  autoAttackBuildings?: boolean;
   countsForVictory: boolean;
   container: ContainerTemplate | undefined;
   hackInternet: HackInternetTemplate | undefined;
@@ -636,7 +669,7 @@ export interface ThingTemplate {
   /** FireWeaponWhenDeadBehavior modules (and sticky bombs' FINAL SlowDeath weapon). */
   deathWeapons: DeathWeapon[];
   /** FireWeaponUpdate: fires this weapon at its own location periodically. */
-  periodicWeapons: Array<{ weapon: WeaponTemplate; initialDelayFrames: number }>;
+  periodicWeapons: Array<{ weapon: WeaponTemplate; initialDelayFrames: number; exclusiveDelayFrames: number }>;
   /** FirestormDynamicGeometryInfoUpdate: a fire ring that grows (and shrinks) and burns what's inside. */
   firestorm:
     | { delayFrames: number; transitionFrames: number; initialRadius: number; finalRadius: number; reverse: boolean; damageEveryFrames: number; damage: number }
@@ -725,6 +758,8 @@ export interface ThingTemplate {
   /** PlacementViewAngle (radians): the angle a building floats at under the cursor when placing. */
   placementViewAngle: number;
   /** NeutronMissileUpdate + HeightDieUpdate (the nuke's flight); distances in units, times engine frames. */
+  /** NeutronBlastBehavior: kills infantry and crews without destroying vehicle hulls. */
+  neutronBlast: { radius: number; air: boolean; allies: boolean } | undefined;
   neutron:
     | {
         initialDist: number; maxTurn: number; damping: number; speed: number; targetAbove: number;
@@ -845,9 +880,9 @@ export interface ThingTemplate {
     | { weapon: WeaponTemplate; primary: string[]; secondary: string[]; scanFrames: number; scanRange: number; velocityFactor: number }
     | undefined;
   /** StealthUpdate: becomes invisible to enemies unless a forbidden condition applies. */
-  stealth: { delayFrames: number; forbidden: Set<string>; innate: boolean; disguise: { revealDistance: number } | undefined } | undefined;
-  /** StealthDetectorUpdate (not mine-only): reveals stealthed enemies within range. */
-  detectorRange: number;
+  stealth: { delayFrames: number; forbidden: Set<string>; innate: boolean; rider: boolean; moveThreshold: number; opacityMin: number; opacityMax: number; pulseFrames: number; disguise: { revealDistance: number } | undefined } | undefined;
+  /** Every StealthDetectorUpdate, including mine-only detectors and contained scouts. */
+  detectors: Array<{ range: number; rate: number; required: string[]; forbidden: string[]; garrisoned: boolean; contained: boolean }>;
   /** Raw INI block for anything the sim does not model yet (and for the client). */
   block: RuleBlock;
 }
@@ -878,6 +913,7 @@ export interface CommandButtonInfo {
   /** Mouse.ini cursor while targeting this command, and when the target is invalid. */
   cursor: string | undefined;
   invalidCursor: string | undefined;
+  radiusCursorType: string | undefined;
 }
 
 /** Compiles INI objects/weapons/locomotors into flat templates on demand (cached). */
@@ -986,7 +1022,10 @@ export class TemplateStore {
               requiredScience: b.get('RequiredScience')?.trim(),
               shared: b.bool('SharedSyncedTimer', false),
               shortcut: b.bool('ShortcutPower', false),
-              radiusCursor: b.num('RadiusCursorRadius', 50),
+              publicTimer: b.bool('PublicTimer', false),
+              radiusCursor: b.num('RadiusCursorRadius', 0),
+              viewRange: b.num('ViewObjectRange', 0),
+              viewFrames: msToFrames(b.num('ViewObjectDuration', 0)),
             }
           : undefined,
       );
@@ -1042,6 +1081,7 @@ export class TemplateStore {
       circlingRadius: loco.num('CirclingRadius', 0),
       airborneTargetingHeight: loco.num('AirborneTargetingHeight', 2147483647),
       minTurnSpeed: loco.num('MinTurnSpeed', 99999),
+      canMoveBackwards: loco.bool('CanMoveBackwards', false),
       block: loco,
     };
   }
@@ -1077,7 +1117,7 @@ export class TemplateStore {
               ? 'construct'
               : command === 'PLAYER_UPGRADE' || command === 'OBJECT_UPGRADE'
                 ? 'upgrade'
-                : command === 'SPECIAL_POWER' || command === 'SPECIAL_POWER_FROM_SHORTCUT'
+                : ['SPECIAL_POWER', 'SPECIAL_POWER_FROM_SHORTCUT', 'SPECIAL_POWER_CONSTRUCT', 'SPECIAL_POWER_CONSTRUCT_FROM_SHORTCUT'].includes(command)
                   ? 'power'
                   : 'other';
         const options = b?.get('Options') ?? '';
@@ -1097,6 +1137,7 @@ export class TemplateStore {
           description: b?.get('DescriptLabel'),
           cursor: b?.get('CursorName')?.trim(),
           invalidCursor: b?.get('InvalidCursorName')?.trim(),
+          radiusCursorType: b?.get('RadiusCursorType')?.trim(),
         };
       });
   }
@@ -1152,7 +1193,7 @@ export class TemplateStore {
   private compileThing(name: string, b: RuleBlock): ThingTemplate {
     const kindOf = new Set((b.get('KindOf') ?? '').split(/\s+/).filter(Boolean));
     const body = b.blocks('Body')[0];
-    const bodyClass = body?.value.split(/\s+/)[0] ?? '';
+    const bodyClass = body?.value.split(/\s+/)[0] ?? 'InactiveBody';
     const maxHealth = body ? body.block.num('MaxHealth', 1) : 0;
 
     const conditionsOf = (value: string | undefined): string[] =>
@@ -1195,6 +1236,7 @@ export class TemplateStore {
     const upgradedLocomotor = this.locomotor(locoName(/SET_NORMAL_UPGRADED/i));
     const taxiLocomotor = this.locomotor(locoName(/SET_TAXIING/i));
     const jetBlock = b.modules('JetAIUpdate')[0];
+    const chinook = b.modules('ChinookAIUpdate')[0];
     const parkingBlock = b.modules('ParkingPlaceBehavior')[0];
 
     const upgradeModules: UpgradeModule[] = b.nodes
@@ -1245,8 +1287,19 @@ export class TemplateStore {
       buildCost: b.num('BuildCost'),
       buildFrames: Math.max(1, Math.round(b.num('BuildTime', 1) * SIM_HZ)),
       maxHealth,
+      subdual: body && body.block.num('SubdualDamageCap') > 0 ? { cap: body.block.num('SubdualDamageCap'), healFrames: Math.max(1, msToFrames(body.block.num('SubdualDamageHealRate'))), healAmount: body.block.num('SubdualDamageHealAmount') } : undefined,
       // Inactive bodies (fields, firestorms) cannot be damaged, only expire.
-      immortal: /ImmortalBody|HighlanderBody|InactiveBody/i.test(bodyClass),
+      immortal: /ImmortalBody|InactiveBody/i.test(bodyClass),
+      highlander: bodyClass === 'HighlanderBody',
+      treeTopple: (() => {
+        const m = b.modules('ToppleUpdate')[0];
+        return m ? { velocity: m.num('InitialVelocityPercent', 0.2), acceleration: m.num('InitialAccelPercent', 0.01), bounce: m.num('BounceVelocityPercent', 0.3), kill: m.bool('KillWhenFinishedToppling', true), stump: m.get('StumpName'), fx: m.get('ToppleFX'), bounceFx: m.get('BounceFX') } : undefined;
+      })(),
+      collideWeapon: (() => {
+        const m = b.modules('FireWeaponCollide')[0];
+        const weapon = this.weapon(m?.get('CollideWeapon'));
+        return weapon ? { weapon, requiresFlame: /\bAFLAME\b/.test(m?.get('RequiredStatus') ?? '') } : undefined;
+      })(),
       armor,
       primary: defaultWeapons?.primary,
       secondary: defaultWeapons?.secondary,
@@ -1291,17 +1344,24 @@ export class TemplateStore {
       energyBonus: b.num('EnergyBonus'),
       geometry: {
         box: /box/i.test(b.get('Geometry') ?? ''),
-        major: b.num('GeometryMajorRadius', 5),
-        minor: b.num('GeometryMinorRadius', b.num('GeometryMajorRadius', 5)),
-        height: b.num('GeometryHeight', 10),
+        major: b.num('GeometryMajorRadius', 1),
+        minor: b.num('GeometryMinorRadius', 1),
+        height: b.num('GeometryHeight', 1),
       },
       energy: b.num('EnergyProduction'),
       commandSet: b.get('CommandSet'),
       prerequisites,
-      visionRange: b.num('VisionRange', 200),
+      visionRange: b.num('VisionRange', 0),
       isStructure,
       isUnit,
       isDozer: kindOf.has('DOZER'),
+      chinook: chinook ? {
+        ropes: chinook.num('NumRopes', 0),
+        delayMin: msToFrames(chinook.num('PerRopeDelayMin', 1000)),
+        delayMax: msToFrames(chinook.num('PerRopeDelayMax', 1000)),
+        rappelSpeed: chinook.num('RappelSpeed', 30),
+        minDropHeight: chinook.num('MinDropHeight', 40),
+      } : undefined,
       gatherer: gatherBlock
         ? {
             maxBoxes: gatherBlock.num('MaxBoxes', 1),
@@ -1418,6 +1478,14 @@ export class TemplateStore {
       exitRally: parseCoord(exit?.get('NaturalRallyPoint') ?? 'X:40 Y:0 Z:0'),
       hasTurret: turret !== undefined,
       turretTurnRate: ((turret?.num('TurretTurnRate', 90) ?? 90) * Math.PI) / 180,
+      turretElevation: {
+        enabled: turret?.bool('AllowsPitch', false) ?? false,
+        rate: (turret?.num('TurretPitchRate', 90) ?? 90) * Math.PI / 180,
+        natural: (turret?.num('NaturalTurretPitch', 0) ?? 0) * Math.PI / 180,
+        fire: (turret?.num('FirePitch', 0) ?? 0) * Math.PI / 180,
+        minimum: (turret?.num('MinPhysicalPitch', 0) ?? 0) * Math.PI / 180,
+        ground: (turret?.num('GroundUnitPitch', 0) ?? 0) * Math.PI / 180,
+      },
       turretIdle: {
         recenterFrames: msToFrames(turret?.num('RecenterTime', 2000) ?? 2000),
         scan:
@@ -1430,7 +1498,9 @@ export class TemplateStore {
               }
             : undefined,
       },
-      autoAcquire: ai?.bool('AutoAcquireEnemiesWhenIdle', true) ?? false,
+      autoAcquire: ai?.bool('AutoAcquireEnemiesWhenIdle', false) ?? false,
+      autoAcquireStealthed: /\bStealthed\b/i.test(ai?.get('AutoAcquireEnemiesWhenIdle') ?? ''),
+      autoAttackBuildings: /\bATTACK_BUILDINGS\b/i.test(ai?.get('AutoAcquireEnemiesWhenIdle') ?? ''),
       countsForVictory: isUnit || (isStructure && kindOf.has('MP_COUNT_FOR_VICTORY')),
       container: compileContainer(b),
       hijacker: (() => {
@@ -1491,8 +1561,8 @@ export class TemplateStore {
       deathWeapons: this.deathWeapons(b),
       periodicWeapons: b
         .modules('FireWeaponUpdate')
-        .map((m) => ({ weapon: this.weapon(m.get('Weapon')), initialDelayFrames: msToFrames(m.num('InitialDelay', 0)) }))
-        .filter((p): p is { weapon: WeaponTemplate; initialDelayFrames: number } => p.weapon !== undefined),
+        .map((m) => ({ weapon: this.weapon(m.get('Weapon')), initialDelayFrames: msToFrames(m.num('InitialDelay', 0)), exclusiveDelayFrames: msToFrames(m.num('ExclusiveWeaponDelay', 0)) }))
+        .filter((p): p is { weapon: WeaponTemplate; initialDelayFrames: number; exclusiveDelayFrames: number } => p.weapon !== undefined),
       firestorm: (() => {
         const m = b.modules('FirestormDynamicGeometryInfoUpdate')[0];
         return m
@@ -1523,7 +1593,12 @@ export class TemplateStore {
         const m = b.modules('StealthUpdate')[0];
         return m
           ? {
-              delayFrames: msToFrames(m.num('StealthDelay', 2500)),
+              delayFrames: msToFrames(m.num('StealthDelay', 0xffffffff / 30 * 1000)),
+              rider: m.bool('UseRiderStealth', false),
+              moveThreshold: m.num('MoveThresholdSpeed', 0),
+              opacityMin: m.num('FriendlyOpacityMin', 0.5),
+              opacityMax: m.num('FriendlyOpacityMax', 1),
+              pulseFrames: Math.max(1, msToFrames(m.num('PulseFrequency', 1000))),
               forbidden: new Set((m.get('StealthForbiddenConditions') ?? '').trim().split(/\s+/).map((c) => c.toUpperCase()).filter((c) => c && c !== 'NONE')),
               // Disguise units (bomb truck) only hide once they have disguised.
               innate: m.bool('InnateStealth', true) && !m.bool('DisguisesAsTeam', false),
@@ -1531,10 +1606,14 @@ export class TemplateStore {
             }
           : undefined;
       })(),
-      detectorRange: (() => {
-        const m = b.modules('StealthDetectorUpdate').find((d) => !d.get('ExtraRequiredKindOf'));
-        return m ? m.num('DetectionRange', b.num('VisionRange', 200)) : 0;
-      })(),
+      detectors: b.modules('StealthDetectorUpdate').map((m) => ({
+        range: m.num('DetectionRange', 0),
+        rate: Math.max(1, msToFrames(m.num('DetectionRate', 1000 / 30))),
+        required: (m.get('ExtraRequiredKindOf') ?? '').trim().split(/\s+/).filter(Boolean),
+        forbidden: (m.get('ExtraForbiddenKindOf') ?? '').trim().split(/\s+/).filter(Boolean),
+        garrisoned: m.bool('CanDetectWhileGarrisoned', false),
+        contained: m.bool('CanDetectWhileContained', false),
+      })),
       deathOcls: b.modules('CreateObjectDie').map((m) => m.get('CreationList')).filter((x): x is string => !!x),
       powerModules,
       abilities: powerModules.filter((m) => m.moduleClass === 'SpecialAbilityUpdate').map((m) => this.ability(m, powerModules)),
@@ -1622,6 +1701,10 @@ export class TemplateStore {
       factoryExitWidth: b.num('FactoryExitWidth', 0),
       factoryExtraBibWidth: b.num('FactoryExtraBibWidth', 0),
       placementViewAngle: (b.num('PlacementViewAngle', 0) * Math.PI) / 180,
+      neutronBlast: (() => {
+        const m = b.modules('NeutronBlastBehavior')[0];
+        return m ? { radius: m.num('BlastRadius', 10), air: m.bool('AffectAirborne', true), allies: m.bool('AffectAllies', true) } : undefined;
+      })(),
       neutron: (() => {
         const m = b.modules('NeutronMissileUpdate')[0];
         if (!m) return undefined;
@@ -1747,8 +1830,8 @@ export class TemplateStore {
         const m = b.modules('DeployStyleAIUpdate')[0];
         if (!m) return undefined;
         return {
-          unpackFrames: Math.max(1, Math.ceil(engineFrames(m.num('UnpackTime', 0)) / 2)),
-          packFrames: Math.max(1, Math.ceil(engineFrames(m.num('PackTime', 0)) / 2)),
+          unpackFrames: Math.max(1, Math.ceil(engineFrames(m.num('UnpackTime', 0)) / ENGINE_FRAMES_PER_TICK)),
+          packFrames: Math.max(1, Math.ceil(engineFrames(m.num('PackTime', 0)) / ENGINE_FRAMES_PER_TICK)),
           turretsOnlyDeployed: m.bool('TurretsFunctionOnlyWhenDeployed', false),
           centerBeforePacking: m.bool('TurretsMustCenterBeforePacking', false),
         };
@@ -1807,7 +1890,7 @@ export class TemplateStore {
       dies: {
         createObject: b.modules('CreateObjectDie').flatMap((m) => {
           const ocl = m.get('CreationList')?.trim();
-          return ocl ? [{ mux: dieMux(m), ocl }] : [];
+          return ocl ? [{ mux: dieMux(m), ocl, transferHealth: m.bool('TransferPreviousHealth', false) }] : [];
         }),
         ejectPilot: b.modules('EjectPilotDie').map((m) => ({ mux: dieMux(m), air: m.get('AirCreationList')?.trim(), ground: m.get('GroundCreationList')?.trim() })),
         crates: b.modules('CreateCrateDie').map((m) => ({ mux: dieMux(m), crates: m.all('CrateData').flatMap((v) => v.trim().split(/\s+/)) })),
@@ -2010,7 +2093,7 @@ export class TemplateStore {
         const weapon = this.weapon(m?.get('GeometryBasedDamageWeapon')?.trim());
         return weapon ? { weapon, fx: m?.get('GeometryBasedDamageFX')?.trim() } : undefined;
       })(),
-      transportSlots: b.num('TransportSlotCount', 1),
+      transportSlots: b.num('TransportSlotCount', 0),
       repairRate: (b.modules('DozerAIUpdate')[0] ?? b.modules('WorkerAIUpdate')[0])?.num('RepairHealthPercentPerSecond', 0) ?? 0,
       baseRegen: b.modules('BaseRegenerateUpdate').length > 0,
       autoHeal: (() => {
@@ -2092,6 +2175,7 @@ function compileWeapon(name: string, b: RuleBlock): WeaponTemplate {
     name,
     damage: b.num('PrimaryDamage'),
     radius: b.num('PrimaryDamageRadius'),
+    radiusAffects: new Set((b.get('RadiusDamageAffects') ?? 'ALLIES ENEMIES NEUTRALS').trim().toUpperCase().split(/\s+/)),
     secondaryDamage: b.num('SecondaryDamage'),
     scatterRadius: b.num('ScatterRadius', 0),
     scatterVsInfantry: b.num('ScatterRadiusVsInfantry', 0),
@@ -2114,15 +2198,25 @@ function compileWeapon(name: string, b: RuleBlock): WeaponTemplate {
     range: b.num('AttackRange', 100),
     minRange: b.num('MinimumAttackRange'),
     damageType: (b.get('DamageType') ?? 'EXPLOSION').trim().toUpperCase(),
+    damageStatus: b.get('DamageStatusType')?.trim().toUpperCase(),
     speed: speed >= 99999 ? Infinity : speed,
     delayFrames: msToFrames(b.num('DelayBetweenShots', 1000)),
+    suspendFxFrames: msToFrames(b.num('SuspendFXDelay', 0)),
+    delayMaxFrames: /Max:\s*([\d.]+)/i.test(b.get('DelayBetweenShots') ?? '') ? msToFrames(Number(/Max:\s*([\d.]+)/i.exec(b.get('DelayBetweenShots')!)![1])) : undefined,
     clipSize: b.num('ClipSize'),
     showsAmmoPips: b.bool('ShowsAmmoPips', false),
     clipReloadFrames: msToFrames(b.num('ClipReloadTime')),
     autoReload: ((b.get('AutoReloadsClip') ?? 'YES').trim().toUpperCase() as 'YES' | 'NO' | 'RETURN_TO_BASE'),
     // WeaponTemplate: m_antiMask starts as WEAPON_ANTI_GROUND; only `AntiGround = No` clears it.
     antiGround: b.bool('AntiGround', true),
+    antiMine: b.bool('AntiMine', false),
+    continueAttackRange: b.num('ContinueAttackRange'),
     antiAir: b.bool('AntiAirborneVehicle', false),
+    antiAirInfantry: b.bool('AntiAirborneInfantry', false),
+    antiParachute: b.bool('AntiParachute', false),
+    antiSmallMissile: b.bool('AntiSmallMissile', false),
+    antiBallisticMissile: b.bool('AntiBallisticMissile', false),
+    antiProjectile: b.bool('AntiProjectile', false),
     projectile: projectile && !/^none$/i.test(projectile) ? projectile : undefined,
     fireFx: b.get('FireFX'),
     detonationFx: b.get('ProjectileDetonationFX'),
@@ -2208,6 +2302,7 @@ function projectileFlight(b: RuleBlock): ProjectileFlight | undefined {
       useWeaponSpeed: missile.bool('UseWeaponSpeed', false),
       detonateOnNoFuel: missile.bool('DetonateOnNoFuel', false),
       // The default is 3 frames (not ms): just long enough for the contrail to catch up.
+      jamScatter: missile.num('DistanceScatterWhenJammed', 75),
       killSelfDelay: missile.get('KillSelfDelay') === undefined ? 3 : engineFrames(missile.num('KillSelfDelay')),
     };
   }
@@ -2281,6 +2376,9 @@ function compileContainer(b: RuleBlock): ContainerTemplate | undefined {
   return {
     kind: transport ? 'transport' : 'garrison',
     slots: transport ? m.num('Slots', 1) : m.num('ContainMax', 10),
+    exitDelay: engineFrames(m.num('ExitDelay', 0)),
+    enterSound: m.get('EnterSound')?.trim(),
+    exitSound: m.get('ExitSound')?.trim(),
     allowKinds: garrison && !transport ? ['INFANTRY'] : kinds('AllowInsideKindOf'),
     forbidKinds: kinds('ForbidInsideKindOf'),
     passengersFire: garrison && !transport ? true : m.bool('PassengersAllowedToFire', false),
@@ -2304,7 +2402,7 @@ function compileContainer(b: RuleBlock): ContainerTemplate | undefined {
             const [template, modelFlag, weaponFlag, , commandSet] = (riderChange.get(`Rider${i}`) ?? '').trim().split(/\s+/);
             return template && modelFlag && weaponFlag && commandSet ? [{ template, modelFlag: modelFlag.toUpperCase(), weaponFlag: weaponFlag.toUpperCase(), commandSet }] : [];
           }),
-          scuttleFrames: Math.ceil((riderChange.num('ScuttleDelay', 0) * 15) / 1000),
+          scuttleFrames: Math.ceil((riderChange.num('ScuttleDelay', 0) * SIM_HZ) / 1000),
           scuttleState: riderChange.get('ScuttleStatus')?.trim().toUpperCase(),
         }
       : {}),

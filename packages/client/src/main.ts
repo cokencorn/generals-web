@@ -148,13 +148,23 @@ function render(net: Connection): void {
 
 /** Game browser: open games, commander name, create a game. */
 function renderBrowser(net: Connection): void {
+  // Room-list updates can arrive while the user is typing. Preserve drafts and caret.
+  const commander = lobby.querySelector<HTMLInputElement>('input.lobby-name:not(.create-name)');
+  const gameName = lobby.querySelector<HTMLInputElement>('.create-name');
+  const selectedMap = lobby.querySelector<HTMLSelectElement>('.create-map')?.value;
+  const active = document.activeElement;
+  const focusSelector = active === commander && commander ? 'input.lobby-name:not(.create-name)' : active === gameName && gameName ? '.create-name' : undefined;
+  const focusedInput = focusSelector ? active as HTMLInputElement : undefined;
+  const selection = focusedInput ? [focusedInput.selectionStart, focusedInput.selectionEnd] as const : undefined;
+  const commanderDraft = commander?.value ?? storedName();
+  const gameDraft = gameName?.value ?? `${commanderDraft || 'Commander'}'s Game`;
   const open = rooms.filter((r) => !r.started);
   const running = rooms.filter((r) => r.started);
   lobby.innerHTML = `
     <div class="lobby-card wide">
       <h1>Generals <span>Web</span></h1>
       <div class="lobby-sub">Multiplayer</div>
-      <label class="lobby-label">Commander Name<input class="lobby-name" maxlength="24" value="${escapeHtml(storedName())}" /></label>
+      <label class="lobby-label">Commander Name<input class="lobby-name" maxlength="24" value="${escapeHtml(commanderDraft)}" /></label>
       <div class="lobby-label">Games</div>
       <div class="game-list">
         ${
@@ -175,7 +185,7 @@ function renderBrowser(net: Connection): void {
       ${
         creating
           ? `<div class="create-panel">
-              <label class="lobby-label">Game Name<input class="lobby-name create-name" maxlength="32" value="${escapeHtml(`${storedName() || 'Commander'}'s Game`)}" /></label>
+              <label class="lobby-label">Game Name<input class="lobby-name create-name" maxlength="32" value="${escapeHtml(gameDraft)}" /></label>
               <label class="lobby-label">Map<select class="lobby-select create-map">${maps
                 .map((m) => `<option value="${m.slug}"${m.slug === 'tournament-desert' ? ' selected' : ''}>${escapeHtml(m.name)} (${m.players})</option>`)
                 .join('')}</select></label>
@@ -186,13 +196,17 @@ function renderBrowser(net: Connection): void {
       }
       <div class="lobby-error">${escapeHtml(errorText)}</div>
     </div>`;
+  lobby.querySelector<HTMLInputElement>('.lobby-name')!.addEventListener('input', (e) => storeName((e.target as HTMLInputElement).value));
   lobby.querySelector<HTMLInputElement>('.lobby-name')!.addEventListener('change', (e) => {
     const name = (e.target as HTMLInputElement).value.trim();
     storeName(name);
     net.send({ t: 'hello', name });
   });
   for (const b of lobby.querySelectorAll<HTMLButtonElement>('.join')) {
-    b.addEventListener('click', () => net.send({ t: 'joinRoom', id: b.dataset['room']! }));
+    b.addEventListener('click', () => {
+      if (storedName().trim()) net.send({ t: 'hello', name: storedName().trim() });
+      net.send({ t: 'joinRoom', id: b.dataset['room']! });
+    });
   }
   lobby.querySelector('.create')?.addEventListener('click', () => {
     creating = true;
@@ -204,13 +218,20 @@ function renderBrowser(net: Connection): void {
   });
   const select = lobby.querySelector<HTMLSelectElement>('.create-map');
   if (select) {
+    if (selectedMap && maps.some((m) => m.slug === selectedMap)) select.value = selectedMap;
     mountPreview(select.value);
     select.addEventListener('change', () => mountPreview(select.value));
   }
   lobby.querySelector('.create-go')?.addEventListener('click', () => {
     creating = false;
+    if (storedName().trim()) net.send({ t: 'hello', name: storedName().trim() });
     net.send({ t: 'create', name: lobby.querySelector<HTMLInputElement>('.create-name')!.value, map: select!.value });
   });
+  if (focusSelector) {
+    const input = lobby.querySelector<HTMLInputElement>(focusSelector);
+    input?.focus();
+    if (selection && selection[0] !== null && selection[1] !== null) input?.setSelectionRange(selection[0], selection[1]);
+  }
 }
 
 /** A room: settings (host), player slots with faction/colour/team, ready and start. */

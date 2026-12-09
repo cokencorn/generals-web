@@ -11,20 +11,26 @@
  * per turn and report state hashes.
  */
 
-/** Sim frames per network turn (15 Hz sim → a turn every ~133 ms). */
-export const TURN_FRAMES = 2;
-export const TURN_MS = Math.round((TURN_FRAMES * 1000) / 15);
+/** Sim frames per network turn (30 Hz sim → a turn every ~133 ms). */
+export const TURN_FRAMES = 4;
+export const TURN_MS = Math.round((TURN_FRAMES * 1000) / 30);
 /** Clients report their state hash every N turns. */
 export const HASH_EVERY_TURNS = 5;
 
 export const FACTIONS = ['FactionAmerica', 'FactionChina', 'FactionGLA'] as const;
 export type Faction = (typeof FACTIONS)[number];
 
+export type GuardMode = 'normal' | 'withoutPursuit' | 'air';
+
 /** Gameplay commands. Object ids refer to simulation object ids. */
 export type Command =
   | { t: 'move'; ids: number[]; x: number; y: number; attackMove?: boolean }
   | { t: 'attack'; ids: number[]; target: number }
   | { t: 'stop'; ids: number[] }
+  | { t: 'waypoint'; ids: number[]; x: number; y: number }
+  | { t: 'formation'; ids: number[] }
+  /** Guard a ground position, retaining the order after each engagement. */
+  | { t: 'guard'; ids: number[]; x: number; y: number; mode: GuardMode }
   | { t: 'build'; id: number; template: string; x: number; y: number; angle: number }
   | { t: 'construct'; ids: number[]; target: number }
   | { t: 'train'; id: number; template: string }
@@ -35,6 +41,7 @@ export type Command =
   /** Board a transport or garrison a building. */
   | { t: 'enter'; ids: number[]; target: number }
   | { t: 'evacuate'; id: number }
+  | { t: 'combatDrop'; ids: number[]; x: number; y: number; target?: number }
   | { t: 'hackInternet'; ids: number[] }
   | { t: 'overcharge'; id: number }
   /** SWITCH_WEAPON: lock the objects onto a weapon slot (demo trap fuse modes / detonate). */
@@ -45,6 +52,7 @@ export type Command =
   /** FIRE_WEAPON: use one weapon slot at a ground point, an object, or (neither) on the spot. */
   | { t: 'fireWeapon'; ids: number[]; slot: number; x?: number; y?: number; target?: number }
   /** Fire a special power from a source object at a location (and/or target object). */
+  | { t: 'powerConstruct'; id: number; power: string; x: number; y: number; angle: number }
   | { t: 'power'; id: number; power: string; x: number; y: number; target: number; option?: number }
   /** Spend general promotion points on a science. */
   | { t: 'science'; science: string }
@@ -126,7 +134,16 @@ export interface RoomState {
   seats: RoomSeat[];
 }
 
+export type CommunicationRequest =
+  | { t: 'chat'; text: string; allies: boolean }
+  | { t: 'beacon'; x: number; y: number; remove?: boolean };
+
+export type CommunicationMessage =
+  | { t: 'chat'; slot: number; name: string; text: string; allies: boolean }
+  | { t: 'beacon'; slot: number; x: number; y: number; remove: boolean };
+
 export type ClientMessage =
+  | CommunicationRequest
   /** Enter the game browser under a commander name. */
   | { t: 'hello'; name: string }
   | { t: 'create'; name: string; map: string }
@@ -146,6 +163,7 @@ export type ClientMessage =
   | { t: 'loaded' };
 
 export type ServerMessage =
+  | CommunicationMessage
   | { t: 'maps'; maps: MapInfo[] }
   | { t: 'rooms'; rooms: RoomSummary[] }
   /** The room you are in (sent on every change); null when you left or it closed. */

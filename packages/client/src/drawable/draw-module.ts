@@ -42,6 +42,7 @@ export interface ConditionStateInfo {
   turret: string | undefined;
   /** TurretArtAngle: the turret model's rest facing relative to the chassis (radians). */
   turretArtAngle: number;
+  turretArtPitch: number;
   /** WeaponHideShowBone: one sub-object per slot hidden while that weapon's clip is empty. */
   weaponHideShow: Map<string, string>;
   turretPitch: string | undefined;
@@ -55,6 +56,7 @@ export interface DrawModuleData {
   tag: string;
   states: ConditionStateInfo[];
   okToChangeColor: boolean;
+  animationsRequirePower: boolean;
   /** W3DTankDraw: tread texture UV scroll per (30 Hz) frame. */
   treadRate: number;
   /** Treads scroll straight above this share of max speed, and counter-scroll to pivot below that one. */
@@ -105,6 +107,7 @@ function emptyState(): ConditionStateInfo {
     launchBone: new Map(),
     turret: undefined,
     turretArtAngle: 0,
+    turretArtPitch: 0,
     weaponHideShow: new Map(),
     turretPitch: undefined,
     speedRange: [1, 1],
@@ -224,6 +227,9 @@ function applyStateFields(into: ConditionStateInfo, block: RuleBlock, copiedFrom
       case 'turret':
         into.turret = firstToken(value);
         break;
+      case 'turretartpitch':
+        into.turretArtPitch = (Number(firstToken(value)) || 0) * (Math.PI / 180);
+        break;
       case 'turretartangle':
         into.turretArtAngle = (Number(firstToken(value)) || 0) * (Math.PI / 180);
         break;
@@ -254,6 +260,7 @@ export function simpleDrawModule(fields: Partial<DrawModuleData>): DrawModuleDat
     tag: '',
     states: [],
     okToChangeColor: false,
+    animationsRequirePower: true,
     treadRate: 0,
     treadDriveFraction: 0.3,
     treadPivotFraction: 0.6,
@@ -294,6 +301,7 @@ export function parseDrawModules(object: RuleBlock): DrawModuleData[] {
       tag,
       states: [],
       okToChangeColor: b.bool('OkToChangeModelColor', false),
+      animationsRequirePower: b.bool('AnimationsRequirePower', true),
       treadRate: b.num('TreadAnimationRate', 0),
       ignoreFlags: new Set(parseFlags(b.get('IgnoreConditionStates') ?? '')),
       projectileFeedbackSlots: new Set(parseFlags(b.get('ProjectileBoneFeedbackEnabledSlots') ?? '')),

@@ -18,6 +18,9 @@ export class Minimap {
   private readonly offsetX: number;
   private readonly offsetY: number;
   onNavigate: (x: number, y: number) => void = () => {};
+  onOrder: (x: number, y: number, waypoint: boolean) => void = () => {};
+  hasArmedOrder: () => boolean = () => false;
+  beacons: ReadonlyMap<number, { x: number; y: number }> = new Map();
   fog: FogOfWar | undefined;
   private shroudLayer: HTMLCanvasElement | undefined;
   private shroudAge = 1;
@@ -37,18 +40,24 @@ export class Minimap {
     this.ctx = this.element.getContext('2d')!;
     this.background = renderTerrain(map, size, this.scale, this.offsetX, this.offsetY);
     let dragging = false;
-    const navigate = (e: MouseEvent): void => {
+    const navigate = (e: MouseEvent, order = false): void => {
       // The radar may be displayed scaled (control bar transform): map back to canvas pixels.
       const rect = this.element.getBoundingClientRect();
       const px = ((e.clientX - rect.left) * size) / rect.width;
       const py = ((e.clientY - rect.top) * size) / rect.height;
       const x = (px - this.offsetX) / this.scale;
       const y = (size - this.offsetY - py) / this.scale;
-      this.onNavigate(x, y);
+      if (!this.game.hasRadar(this.you) || x < 0 || y < 0 || x > map.playableWidth || y > map.playableHeight) return;
+      if (order) this.onOrder(x, y, e.altKey);
+      else this.onNavigate(x, y);
     };
+    this.element.addEventListener('contextmenu', (e) => e.preventDefault());
     this.element.addEventListener('mousedown', (e) => {
-      dragging = true;
-      navigate(e);
+      if (e.button !== 0 && e.button !== 2) return;
+      const order = e.button === 2 || e.altKey || this.hasArmedOrder();
+      dragging = !order;
+      navigate(e, order);
+      e.preventDefault();
     });
     window.addEventListener('mousemove', (e) => dragging && navigate(e));
     window.addEventListener('mouseup', () => {
@@ -91,7 +100,8 @@ export class Minimap {
       if (!isShown(o.id)) {
         continue;
       }
-      const player = this.game.players[o.owner];
+      const shownOwner = this.game.apparentOwner(o, this.you);
+      const player = this.game.players[shownOwner];
       const x = this.offsetX + o.x * this.scale;
       const y = this.size - this.offsetY - o.y * this.scale;
       if (o.template.supplyBoxes > 0) {
@@ -107,6 +117,13 @@ export class Minimap {
         ctx.strokeStyle = 'rgba(255,255,255,0.6)';
         ctx.strokeRect(x - s / 2 - 0.5, y - s / 2 - 0.5, s + 1, s + 1);
       }
+    }
+    for (const [slot, beacon] of this.beacons) {
+      ctx.strokeStyle = `#${(this.game.players[slot]?.color ?? 0xffffff).toString(16).padStart(6, '0')}`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(this.offsetX + beacon.x * this.scale, this.size - this.offsetY - beacon.y * this.scale, 6, 0, Math.PI * 2);
+      ctx.stroke();
     }
     if (view.length === 4) {
       ctx.strokeStyle = 'rgba(255,255,255,0.85)';

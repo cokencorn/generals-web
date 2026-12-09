@@ -1,12 +1,14 @@
-import type { Command, PlayerSetup } from '@gw/protocol/index.ts';
+import type { Command, GuardMode, PlayerSetup } from '@gw/protocol/index.ts';
 import { dacos, dcos, datan2, dhypot, dsin, dist, dist2, hashMix, Rng, wrapAngle } from './dmath.ts';
 import { CELL, groundHeight, terrainHeight, type GameMap } from './map.ts';
 import { PathGrid, unitFootprint, type PathUnit, type Point } from './pathfind.ts';
 import { Powers } from './powers.ts';
+import { columnPaths, type GroupMember } from './group-movement.ts';
 import type { RuleBlock } from './rules.ts';
 import { groundHitCounts, launchProjectile, stepProjectile, touches, type Projectile } from './projectiles.ts';
 import {
   FRAME_SECONDS,
+  ENGINE_FRAMES_PER_TICK,
   SIM_HZ,
   TemplateStore,
   inNameSet,
@@ -26,7 +28,7 @@ export const SELL_PERCENTAGE = 0.5;
 const MAX_QUEUE = 9;
 /** Damage::IsHealthDamagingDamage: status, subdual and pilot/garrison kills don't touch health. */
 const HEALTH_DAMAGING = (type: string): boolean =>
-  !['STATUS', 'SUBDUAL_MISSILE', 'SUBDUAL_VEHICLE', 'SUBDUAL_BUILDING', 'SUBDUAL_UNRESISTABLE', 'KILLPILOT', 'KILL_GARRISONED'].includes(type);
+  !['STATUS', 'SUBDUAL_MISSILE', 'SUBDUAL_VEHICLE', 'SUBDUAL_BUILDING', 'SUBDUAL_UNRESISTABLE', 'KILL_PILOT', 'KILL_GARRISONED'].includes(type);
 /** GameData Gravity (-64/s²) per engine frame squared. */
 const GRAVITY_PER_FRAME = -64 / 900;
 
@@ -99,6 +101,22 @@ const REALLY_DAMAGED_RATIO = 0.35;
 const BASE_REGEN_PER_SECOND = 0.003;
 const BASE_REGEN_DELAY_FRAMES = 3 * SIM_HZ;
 
+/** Default/AIData.ini: human-controlled units' guard ranges and scan/chase timings. */
+const GUARD_INNER = 1.8;
+const GUARD_OUTER = 2.2;
+const GUARD_CHASE_FRAMES = 10 * SIM_HZ;
+const GUARD_SCAN_FRAMES = Math.round(0.5 * SIM_HZ);
+const GUARD_RETURN_SCAN_FRAMES = SIM_HZ;
+
+export interface GuardOrder {
+  kind: 'guard';
+  x: number;
+  y: number;
+  mode: GuardMode;
+  nextScan: number;
+  chaseUntil: number;
+}
+
 export interface Player {
   slot: number;
   name: string;
@@ -130,20 +148,23 @@ export interface Player {
 
 export type Order =
   | { kind: 'idle' }
-  | { kind: 'move'; x: number; y: number; attackMove: boolean }
-  | { kind: 'attack'; target: number; auto: boolean; secondaryLocked?: boolean; lockedSlot?: number; shotsLeft?: number; resume?: { x: number; y: number } }
+  | GuardOrder
+  | { kind: 'move'; x: number; y: number; attackMove: boolean; speedCap?: number }
+  | { kind: 'attack'; target: number; auto: boolean; secondaryLocked?: boolean; lockedSlot?: number; shotsLeft?: number; clearing?: { x: number; y: number; owner: number; range: number }; resume?: { x: number; y: number }; guard?: GuardOrder }
   /** AIAttackPositionState (force-fire ground / FIRE_WEAPON at a point), on a locked slot. */
   | { kind: 'attackPos'; x: number; y: number; lockedSlot: number; shotsLeft?: number }
   | { kind: 'construct'; target: number }
   | { kind: 'gather'; dock: number; center: number; phase: 'toDock' | 'loading' | 'toCenter' | 'unloading'; timer: number }
   | { kind: 'enter'; target: number }
+  | { kind: 'unload' }
+  | { kind: 'combatDrop'; x: number; y: number; target: number; next: number[]; dropping: boolean }
   | { kind: 'repair'; target: number }
   /** AIDockMachine at a RepairDockUpdate: wait, drive in, get repaired, drive out. */
   | { kind: 'dock'; target: number; phase: 'approach' | 'enter' | 'action' | 'exit'; rate: number }
   | { kind: 'hack'; phase: 'unpack' | 'hack'; timer: number }
   | { kind: 'carBomb'; target: number }
   /** Hijack / sabotage: run into the target, then apply the CrateCollide. */
-  | { kind: 'infiltrate'; target: number }
+  | { kind: 'infiltrate'; target: number; guard?: GuardOrder }
   | { kind: 'ability'; power: string; target: number; x: number; y: number; phase: 'approach' | 'unpack' | 'prep' | 'pack'; timer: number };
 
 export interface QueueItem {
@@ -165,7 +186,9 @@ export interface GameObject {
   z: number;
   angle: number;
   turretAngle: number;
+  turretPitch: number;
   health: number;
+  previousHealth?: number;
   /** Construction progress 0..1 (1 = complete). Units are always 1. */
   built: number;
   order: Order;
@@ -314,6 +337,7 @@ export interface GameObject {
   bonusFlags: Set<string>;
   /** Extra model-condition flags for the client (ModelConditionUpgrade). */
   modelFlags: Set<string>;
+  idleSince?: number;
   locomotorUpgraded: boolean;
   commandSet: string | undefined;
   energyBonusActive: boolean;
@@ -339,8 +363,14 @@ export interface GameObject {
   slave: { wait: number; repair: 'none' | 'ready' | 'extending' | 'welding' | 'retracting'; ox: number; oy: number };
   /** Id of the transport/garrison this object is inside (0 = none). */
   containedIn: number;
+  waypoints?: Array<{ x: number; y: number }>;
+  /** AIRappelState continues independently of the helicopter's current order. */
+  rappel?: { source: number; target: number; speed: number };
   /** Ids of objects inside this container. */
   passengers: number[];
+  nextExitFrame: number;
+  lastEnterSound: number;
+  lastExitSound: number;
   /** Neutral buildings revert to neutral when their garrison leaves. */
   neutralHome: boolean;
   lastDamageFrame: number;
@@ -416,6 +446,7 @@ export interface GameObject {
   cmFlares: number[];
   /** Stunned by a shockwave: ballistic flight and tumble (per engine frame) until at rest. */
   /** PhysicsBehavior flight after a shock or throw; `stunned` (shockwaves) dies landing upside down. */
+  treeTopple?: { dirX: number; dirY: number; angle: number; velocity: number; acceleration: number; down: boolean; yaw: number; yawDelta: number; yawSteps: number };
   tumble: { vx: number; vy: number; vz: number; pitch: number; roll: number; pr: number; rr: number; yr: number; stunned?: boolean } | undefined;
   /** Consecutive shots at the current target (PreAttackType = PER_ATTACK). */
   shotsAtTarget: number;
@@ -424,6 +455,8 @@ export interface GameObject {
   scatterUnused: number[];
   /** Ground forward speed (units/s), ramped by Acceleration/Braking. */
   speed: number;
+  /** Wheeled locomotor reverse/three-point-turn state. */
+  groundReverse?: boolean;
   /** Aircraft velocity (units/s) — Locomotor/PhysicsBehavior motion for AIR locomotors. */
   vx: number;
   vy: number;
@@ -435,6 +468,7 @@ export interface GameObject {
   jet: JetState | undefined;
   /** The current flight leg (its start and goal), for Path::computeFlightDistToGoal. */
   flight: { sx: number; sy: number; gx: number; gy: number } | undefined;
+  airAttackApproach: Point | undefined;
   /** Locomotor IS_BRAKING (HOVER sliding exactly into an explicit goal). */
   flightBraking: boolean;
   /** ParkingPlaceBehavior: occupant of each parking space, and each runway's user (0 = free). */
@@ -453,15 +487,24 @@ export interface GameObject {
   bornFrame: number;
   /** Next frame each FireWeaponUpdate module fires. */
   nextPeriodicFire: number[];
+  periodicClips: number[];
   healBurstDone: boolean;
   /** Stealth: allowed (innate or StealthUpgrade), currently hidden, frames until hidden. */
   stealthEnabled: boolean;
+  stealthGrantedByPower?: boolean;
+  autoAcquireAfter?: number;
+  formation?: { id: number; x: number; y: number };
+  detectorNext?: number[];
   stealthed: boolean;
   stealthDelay: number;
   /** Revealed to enemies by a detector until this frame. */
   detectedUntil: number;
   /** Hacked (DISABLED_HACKED) until this frame: no production, power, weapons or movement. */
   disabledUntil: number;
+  subdualDamage?: number;
+  subdualHealAt?: number;
+  faerieFireUntil?: number;
+  unmanned?: boolean;
   /**
    * SpectreGunshipUpdate: status, the power's centre, the player-movable reticle, the strafing
    * aim point, orbit end (engine frame), howitzer follow counter and next gattling shot.
@@ -484,6 +527,9 @@ export interface GameObject {
   /** MissileLauncherBuildingUpdate door state, its timeout (engine frame) and the state after it. */
   siloState: 'closed' | 'opening' | 'open' | 'waiting' | 'closing';
   siloTimeout: number;
+  siloAnimationFrames: number;
+  parkingHealIds: number[];
+  parkingHealAt: number;
   siloNext: 'closed' | 'opening' | 'open' | 'waiting' | 'closing';
   /** A dropped bomb's fall: vertical speed (per engine frame) and its SmartBomb target. */
   bomb: { vz: number; tx: number; ty: number } | undefined;
@@ -641,6 +687,8 @@ export interface JetState {
   reloadFrames: number;
   /** The order pending when the reload began (a newer one interrupts it). */
   reloadOrder: Order | undefined;
+  /** A guard stint survives returning to the airfield for ammunition. */
+  guardOrder?: GuardOrder;
   /** Frames spent idle in the air (ReturnToBaseIdleTime). */
   idleFrames: number;
   /** The last airborne order was an attack (returns home when its victim dies). */
@@ -728,7 +776,7 @@ interface AirOptions {
 export type SimEvent =
   | { t: 'fire'; id: number; weapon: WeaponTemplate; slot: 'PRIMARY' | 'SECONDARY' | 'TERTIARY'; tx: number; ty: number; tz: number; target: number }
   | { t: 'impact'; weapon: WeaponTemplate; x: number; y: number; z: number; atSource?: boolean }
-  | { t: 'fx'; fx: string; x: number; y: number; z: number }
+  | { t: 'fx'; fx: string; x: number; y: number; z: number; owner?: number }
   | { t: 'assist'; from: number; helper: number; target: number }
   | { t: 'ejected'; id: number; x: number; y: number; z: number; owner: number; template: ThingTemplate }
   | { t: 'crate'; id: number; by: number; x: number; y: number; z: number; money: boolean }
@@ -748,6 +796,7 @@ export type SimEvent =
       slow?: { index: number; sink: number; midpoint: number; destruction: number; picks: Record<string, { fx: number; ocl: number }> };
       /** StructureToppleUpdate: fall direction (unit vector) and the delay before it tips (engine frames). */
       topple?: { dirX: number; dirY: number; delay: number };
+      treePose?: GameObject['treeTopple'];
       /** Velocity at death (units/s), for aircraft crash arcs. */
       vx: number;
       vy: number;
@@ -764,7 +813,7 @@ export type SimEvent =
   | { t: 'promoted'; id: number; level: number }
   | { t: 'rankup'; slot: number; rank: number }
   | { t: 'science'; slot: number; science: string }
-  | { t: 'power'; slot: number; power: string; x: number; y: number }
+  | { t: 'power'; slot: number; power: string; x: number; y: number; source: { x: number; y: number; z: number } }
   | { t: 'flyby'; template: string; owner: number; x0: number; y0: number; x1: number; y1: number; frames: number; count: number }
   | { t: 'beam'; x: number; y: number; radius: number }
   | { t: 'notice'; slot: number; text: string }
@@ -772,7 +821,7 @@ export type SimEvent =
   | { t: 'captured'; id: number; from: number; to: number }
   | { t: 'cash'; x: number; y: number; amount: number }
   /** A one-shot audio event at a position (HijackDriver, ...). */
-  | { t: 'sound'; event: string; x: number; y: number; z: number }
+  | { t: 'sound'; event: string; x: number; y: number; z: number; owner?: number }
   /** JetAIUpdate sounds: Afterburner on/off, MiscAudio AircraftWheelScreech on touchdown, VoiceLowFuel. */
   | { t: 'jetSound'; id: number; sound: 'afterburner' | 'afterburnerOff' | 'wheelScreech' | 'lowFuel'; x: number; y: number; z: number }
   /** An ObjectCreationList's client side (debris) run from a living object. */
@@ -812,6 +861,7 @@ export class Game {
   events: SimEvent[] = [];
   private readonly byId = new Map<number, GameObject>();
   private nextId = 1;
+  private nextFormationId = 1;
   private impacts: Impact[] = [];
   /** Projectile objects in flight (DumbProjectileBehavior / MissileAIUpdate). */
   readonly projectiles: Projectile[] = [];
@@ -888,7 +938,26 @@ export class Game {
     this.updateEnergy();
   }
 
+  private readonly projectileTargets = new WeakMap<Projectile, GameObject>();
+
+  /** Flight objects share normal targeting, but are stepped only by projectile physics. */
+  private projectileTarget(p: Projectile): GameObject {
+    let o = this.projectileTargets.get(p);
+    if (!o) {
+      o = this.createObject(p.template, p.owner, p.x, p.y, 0, 1, -p.id);
+      this.projectileTargets.set(p, o);
+    }
+    o.x = p.x; o.y = p.y; o.z = p.z;
+    o.angle = datan2(p.fy, p.fx);
+    o.health = p.health; o.dead = p.health <= 0;
+    return o;
+  }
+
   get(id: number): GameObject | undefined {
+    if (id < 0) {
+      const p = this.projectiles.find((p) => p.id === -id && p.health > 0);
+      return p ? this.projectileTarget(p) : undefined;
+    }
     const o = this.byId.get(id);
     return o && !o.dead ? o : undefined;
   }
@@ -903,7 +972,7 @@ export class Game {
       // Civilian cars a Terrorist can turn into car bombs are simulated (neutral) too.
       const carBombable = t !== undefined && t.kindOf.has('VEHICLE') && t.weaponSets.some((s) => s.conditions.includes('CARBOMB'));
       // Train cars (RailroadBehavior) run in the sim: locomotives drive, parked carriages get hitched.
-      if (!t || (!(t.isStructure || t.supplyBoxes > 0) && !carBombable && !t.railroad) || t.kindOf.has('SHRUBBERY')) {
+      if (!t || (!(t.isStructure || t.supplyBoxes > 0) && !carBombable && !t.railroad && !t.flammable && !t.treeTopple)) {
         continue;
       }
       const obj = this.spawn(t, -1, p.x, p.y, p.angle, 1);
@@ -932,10 +1001,10 @@ export class Game {
     }
   }
 
-  /** Creates an object; structures claim their footprint on the path grid. */
-  spawn(t: ThingTemplate, owner: number, x: number, y: number, angle: number, built: number): GameObject {
+  /** Initialize state without spawning modules or registering a world object. */
+  private createObject(t: ThingTemplate, owner: number, x: number, y: number, angle: number, built: number, id: number): GameObject {
     const obj: GameObject = {
-      id: this.nextId++,
+      id,
       template: t,
       owner,
       x,
@@ -943,6 +1012,7 @@ export class Game {
       z: 0,
       angle,
       turretAngle: 0,
+      turretPitch: t.turretElevation.natural,
       health: built >= 1 ? t.maxHealth : Math.max(1, t.maxHealth * 0.01),
       built,
       order: { kind: 'idle' },
@@ -1014,6 +1084,9 @@ export class Game {
       neutron: undefined,
       siloState: 'closed',
       siloTimeout: 0,
+      siloAnimationFrames: 0,
+      parkingHealIds: [],
+      parkingHealAt: 0,
       siloNext: 'closed',
       cleanTarget: 0,
       cleanScan: 0,
@@ -1051,6 +1124,9 @@ export class Game {
       slave: { wait: 0, repair: 'none', ox: 0, oy: 0 },
       containedIn: 0,
       passengers: [],
+      nextExitFrame: 0,
+      lastEnterSound: -1,
+      lastExitSound: -1,
       neutralHome: owner < 0,
       lastDamageFrame: -1000,
       autoHealActive: false,
@@ -1113,6 +1189,7 @@ export class Game {
       holdY: y,
       jet: undefined,
       flight: undefined,
+      airAttackApproach: undefined,
       flightBraking: false,
       parkingSpaces: t.parking ? new Array<number>(t.parking.rows * t.parking.cols).fill(0) : [],
       runways: t.parking ? new Array<number>(t.parking.cols).fill(0) : [],
@@ -1125,9 +1202,10 @@ export class Game {
       turretTimer: 0,
       turretScanAngle: 0,
       nextPeriodicFire: t.periodicWeapons.map((p) => this.frame + p.initialDelayFrames),
+      periodicClips: t.periodicWeapons.map((p) => p.weapon.clipSize),
       healBurstDone: false,
       stealthEnabled: t.stealth?.innate ?? false,
-      stealthed: false,
+      stealthed: !!t.stealth?.innate && !t.stealth.rider && t.stealth.delayFrames === 0 && built >= 1,
       stealthDelay: t.stealth?.delayFrames ?? 0,
       detectedUntil: 0,
       disabledUntil: 0,
@@ -1139,6 +1217,12 @@ export class Game {
       disguiseOwner: -1,
       rail: t.railroad ? newRailState(t.railroad.isLocomotive) : undefined,
     };
+    return obj;
+  }
+
+  /** Creates an object; structures claim their footprint on the path grid. */
+  spawn(t: ThingTemplate, owner: number, x: number, y: number, angle: number, built: number): GameObject {
+    const obj = this.createObject(t, owner, x, y, angle, built, this.nextId++);
     obj.z = this.groundZ(obj);
     if (t.isStructure) {
       obj.cells = this.grid.footprintCells(x, y, dcos(angle), dsin(angle), t.geometry.box, t.geometry.major, t.geometry.minor);
@@ -1170,7 +1254,7 @@ export class Game {
         const p = this.spawn(payloadTemplate, owner, x, y, angle, 1);
         p.containedIn = obj.id;
         obj.passengers.push(p.id);
-        this.onContaining(obj, p);
+        this.onContaining(obj, p, true);
       }
     }
     // Player::onUnitCreated: new members join the active battle plan.
@@ -1211,6 +1295,7 @@ export class Game {
     this.updateCrates();
     this.updateStealth();
     this.powers.update();
+    this.updateScenery();
     this.updateCrushing();
     this.updateMines();
     this.updateNukes();
@@ -1225,6 +1310,7 @@ export class Game {
   /** State hash for desync detection. */
   hash(): number {
     let h = hashMix(0x811c9dc5, this.frame);
+    h = hashMix(h, this.nextFormationId);
     for (const p of this.players) {
       h = hashMix(h, p.money);
       h = hashMix(h, p.skill);
@@ -1239,8 +1325,28 @@ export class Game {
       h = hashMix(h, o.maxHealth);
       h = hashMix(h, o.containedIn);
       h = hashMix(h, o.stealthed ? 1 : 0);
+      h = hashMix(h, o.stealthGrantedByPower ? 1 : 0);
+      h = hashMix(h, o.autoAcquireAfter ?? 0);
+      h = hashMix(h, o.parkingHealAt);
+      h = hashMix(h, o.airAttackApproach ? 1 : 0);
+      h = hashMix(h, o.airAttackApproach?.x ?? 0);
+      h = hashMix(h, o.airAttackApproach?.y ?? 0);
+      for (const id of o.parkingHealIds) h = hashMix(h, id);
+      h = hashMix(h, o.formation?.id ?? 0);
+      h = hashMix(h, o.formation?.x ?? 0);
+      h = hashMix(h, o.formation?.y ?? 0);
+      h = hashMix(h, o.order.kind === 'move' ? o.order.speedCap ?? 0 : 0);
       h = hashMix(h, o.owner + 2);
       h = hashMix(h, o.disabledUntil);
+      h = hashMix(h, o.flame);
+      h = hashMix(h, o.aflameEnd);
+      h = hashMix(h, o.smoldering ? 1 : 0);
+      h = hashMix(h, o.groundReverse ? 1 : 0);
+      if (o.treeTopple) {
+        h = hashMix(h, o.treeTopple.angle * 1000000);
+        h = hashMix(h, o.treeTopple.velocity * 1000000);
+        h = hashMix(h, o.treeTopple.yaw * 1000000);
+      }
       h = hashMix(h, o.disguiseOwner + 2);
     }
     for (const f of this.flares.values()) {
@@ -1252,6 +1358,10 @@ export class Game {
       h = hashMix(h, p.x);
       h = hashMix(h, p.y);
       h = hashMix(h, p.z);
+      h = hashMix(h, p.health);
+      h = hashMix(h, p.victim);
+      h = hashMix(h, p.subdualDamage ?? 0);
+      h = hashMix(h, p.jammed ? 1 : 0);
     }
     return h;
   }
@@ -1266,7 +1376,7 @@ export class Game {
       const energy = o.template.energy + (o.energyBonusActive ? o.template.energyBonus : 0);
       // Energy::getProduction is zero while the power is sabotaged.
       if (p && energy > 0 && this.frame < p.powerSabotagedUntil) continue;
-      if (!p || o.dead || o.built < 1 || !energy || o.disabledUntil > this.frame) {
+      if (!p || o.dead || o.built < 1 || !energy || this.isDisabled(o, false)) {
         continue;
       }
       if (energy > 0) {
@@ -1287,7 +1397,7 @@ export class Game {
     let count = 0;
     let proof = 0;
     for (const o of this.objects) {
-      if (o.owner !== slot || !o.radar || o.dead || o.disabledUntil > this.frame) continue;
+      if (o.owner !== slot || !o.radar || o.dead || this.isDisabled(o)) continue;
       count++;
       if (o.radar.proof) proof++;
     }
@@ -1309,8 +1419,29 @@ export class Game {
   }
 
   private apply(slot: number, cmd: Command): void {
-    if ('ids' in cmd) this.assaultCommand(slot, cmd);
+    if ('ids' in cmd) {
+      this.assaultCommand(slot, cmd);
+      if (['move', 'attack', 'stop', 'guard', 'enter', 'construct', 'gather', 'repair', 'combatDrop', 'fireWeapon', 'infiltrate', 'carBomb', 'hackInternet'].includes(cmd.t)) {
+        for (const o of this.owned(slot, cmd.ids).flatMap((u) => [u, ...this.commandedBy(u)])) o.waypoints = undefined;
+      }
+    }
     switch (cmd.t) {
+      case 'formation': {
+        const units = this.owned(slot, cmd.ids).filter((o) => !o.dead && !o.containedIn && !o.held && this.locomotorOf(o));
+        if (!units.length) break;
+        const previous = units[0]!.formation?.id;
+        const unlock = previous !== undefined && units.every((o) => o.formation?.id === previous);
+        const id = this.nextFormationId++;
+        const x = units.reduce((sum, o) => sum + o.x, 0) / units.length;
+        const y = units.reduce((sum, o) => sum + o.y, 0) / units.length;
+        for (const o of units) o.formation = unlock ? undefined : { id, x: o.x - x, y: o.y - y };
+        break;
+      }
+      case 'waypoint': {
+        const units = this.owned(slot, cmd.ids).filter((o) => this.locomotorOf(o) && !o.containedIn && !o.spectre);
+        this.formationMove(units, cmd.x, cmd.y, false, true);
+        break;
+      }
       case 'move': {
         // setSpecialPowerOverridableDestination: an orbiting gunship moves its reticle instead.
         for (const g of this.owned(slot, cmd.ids)) if (g.spectre && g.spectre.status !== 'departing') [g.spectre.rx, g.spectre.ry] = [cmd.x, cmd.y];
@@ -1320,7 +1451,7 @@ export class Game {
       }
       case 'attack': {
         const target = this.get(cmd.target);
-        if (!target || target.owner === slot) {
+        if (!target || this.allied(target.owner, slot)) {
           break;
         }
         for (const o of this.owned(slot, cmd.ids).flatMap((u) => this.commandedBy(u))) {
@@ -1331,9 +1462,18 @@ export class Game {
         break;
       }
       case 'stop':
-        for (const o of this.owned(slot, cmd.ids).flatMap((u) => this.commandedBy(u))) {
+        for (const o of new Set(this.owned(slot, cmd.ids).flatMap((u) => [u, ...this.commandedBy(u)]))) {
           this.setOrder(o, { kind: 'idle' });
+          this.delayAcquisitionForStealth(o);
           if (o.jet) this.jetIdleCommand(o);
+        }
+        break;
+      case 'guard':
+        for (const selected of this.owned(slot, cmd.ids)) {
+          if (!this.canGuard(selected, cmd.mode)) continue;
+          for (const o of new Set([selected, ...this.commandedBy(selected)])) {
+            this.setOrder(o, { kind: 'guard', x: cmd.x, y: cmd.y, mode: cmd.mode, nextScan: this.frame, chaseUntil: 0 });
+          }
         }
         break;
       case 'build':
@@ -1381,6 +1521,7 @@ export class Game {
           for (const o of this.owned(slot, cmd.ids)) {
             if (this.canEnter(o, target)) {
               this.setOrder(o, { kind: 'enter', target: target.id });
+              if (target.template.chinook) this.setOrder(target, { kind: 'idle' });
             } else if (this.canGetRepairedAt(o, target)) {
               this.setOrder(o, { kind: 'dock', target: target.id, phase: 'approach', rate: 0 });
             }
@@ -1391,20 +1532,34 @@ export class Game {
       case 'science':
         this.purchaseScience(slot, cmd.science);
         break;
+      case 'powerConstruct':
+        this.powers.execute(slot, cmd.id, cmd.power, cmd.x, cmd.y, 0, 0, cmd.angle);
+        break;
       case 'power':
         this.powers.execute(slot, cmd.id, cmd.power, cmd.x, cmd.y, cmd.target, cmd.option ?? 0);
         break;
+      case 'combatDrop': {
+        const target = cmd.target === undefined ? undefined : this.get(cmd.target);
+        if (cmd.target !== undefined && !target) break;
+        for (const c of this.owned(slot, cmd.ids)) {
+          if (!this.canCombatDrop(c, target)) continue;
+          const cell = this.grid.nearestOpen(this.grid.cellOf(cmd.x, cmd.y), 30);
+          const at = target ?? (cell >= 0 ? this.grid.centerOf(cell) : undefined);
+          if (at) this.setOrder(c, { kind: 'combatDrop', x: at.x, y: at.y, target: target?.id ?? 0, next: [], dropping: false });
+        }
+        break;
+      }
       case 'evacuate': {
         const c = this.get(cmd.id);
         if (c && c.owner === slot) {
-          this.evacuate(c);
+          if (this.passengersOf(c).length) this.setOrder(c, { kind: 'unload' });
         }
         break;
       }
       case 'repair': {
         const target = this.get(cmd.target);
-        if (target && target.owner === slot && target.template.isStructure && target.built >= 1) {
-          for (const o of this.owned(slot, cmd.ids).filter((u) => u.template.repairRate > 0)) {
+        if (target) {
+          for (const o of this.owned(slot, cmd.ids).filter((u) => this.canRepair(u, target))) {
             this.setOrder(o, { kind: 'repair', target: target.id });
           }
         }
@@ -1427,8 +1582,10 @@ export class Game {
       case 'fireWeapon': {
         const target = cmd.target ? this.get(cmd.target) : undefined;
         for (const o of this.owned(slot, cmd.ids)) {
-          const w = [this.weaponsOf(o).primary, this.weaponsOf(o).secondary, this.weaponsOf(o).tertiary][cmd.slot];
-          if (!w) continue;
+          const set = this.weaponsOf(o);
+          const w = [set.primary, set.secondary, set.tertiary][cmd.slot];
+          if (!w || o.built < 1 || o.containedIn || o.unselectable) continue;
+          if (!set.autoChoose[cmd.slot] && !this.hasWeaponCommand(o, 'FIRE_WEAPON', cmd.slot) && !this.hasWeaponCommand(o, 'SWITCH_WEAPON', cmd.slot)) continue;
           if (target) {
             if (this.canUseOn(o, w, target)) this.setOrder(o, { kind: 'attack', target: target.id, auto: false, lockedSlot: cmd.slot });
           } else if (cmd.x !== undefined && cmd.y !== undefined) {
@@ -1451,6 +1608,7 @@ export class Game {
       }
       case 'switchWeapon':
         for (const o of this.owned(slot, cmd.ids)) {
+          if (!this.hasWeaponCommand(o, 'SWITCH_WEAPON', cmd.slot)) continue;
           if (o.template.demoTrap) {
             if (o.built >= 1) o.demoSlot = cmd.slot;
           } else if ([this.weaponsOf(o).primary, this.weaponsOf(o).secondary, this.weaponsOf(o).tertiary][cmd.slot]) {
@@ -1489,28 +1647,137 @@ export class Game {
     }
   }
 
-  /** Spreads a group move into a loose grid around the target so units don't pile up. */
-  private formationMove(units: GameObject[], x: number, y: number, attackMove: boolean): void {
-    const n = units.length;
-    const side = Math.ceil(Math.sqrt(n));
-    const spacing = 22;
-    units.forEach((o, i) => {
-      const gx = (i % side) - (side - 1) / 2;
-      const gy = Math.floor(i / side) - (side - 1) / 2;
-      const tx = n > 1 ? x + gx * spacing : x;
-      const ty = n > 1 ? y + gy * spacing : y;
-      this.setOrder(o, { kind: 'move', x: tx, y: ty, attackMove });
-    });
+  /** AIGroup column routes with individual offsets for short, small and queued moves. */
+  private formationMove(units: GameObject[], x: number, y: number, attackMove: boolean, queued = false): void {
+    units = units.filter((o) => !o.dead && !o.containedIn && !o.held);
+    if (!units.length) return;
+    const lockedId = units[0]!.formation?.id;
+    const locked = !queued && units.length > 1 && lockedId !== undefined && units.every((o) => o.formation?.id === lockedId) && !units.some((o) => this.locomotorOf(o)?.air);
+    // Damaged members may fall behind; they do not slow the entire formation.
+    const groupSpeed = locked ? Math.min(Infinity, ...units.filter((o) => o.health > o.maxHealth * 0.35).map((o) => this.locomotorOf(o)?.speed ?? Infinity)) : undefined;
+    // AIGroup clamps normal move targets by four cells, plus aircraft clearance.
+    const margin = 40 + Math.max(0, ...units.map((o) => o.template.kindOf.has('PRODUCED_AT_HELIPAD') ? o.template.geometry.major : this.locomotorOf(o)?.air ? 100 : 0));
+    x = Math.max(margin, Math.min(this.map.playableWidth - margin, x));
+    y = Math.max(margin, Math.min(this.map.playableHeight - margin, y));
+    const nearest = [...units].sort((a, b) => dist2(a.x, a.y, x, y) - dist2(b.x, b.y, x, y) || a.id - b.id);
+    const minX = Math.min(...units.map((o) => o.x)), maxX = Math.max(...units.map((o) => o.x));
+    const minY = Math.min(...units.map((o) => o.y)), maxY = Math.max(...units.map((o) => o.y));
+    // GameData's 0.5 factor scales the selection rectangle around its midpoint.
+    const gather = !queued && !locked && units.length > 1 &&
+      x >= minX + (maxX - minX) / 4 && x <= maxX - (maxX - minX) / 4 &&
+      y >= minY + (maxY - minY) / 4 && y <= maxY - (maxY - minY) / 4 &&
+      !units.some((o) => this.locomotorOf(o)?.air && !o.template.kindOf.has('PRODUCED_AT_HELIPAD'));
+    if (gather) {
+      let helicopterIndex = 0;
+      for (const o of nearest) {
+        if (!attackMove) this.delayAcquisitionForStealth(o);
+        let destination = { x, y };
+        if (o.template.kindOf.has('PRODUCED_AT_HELIPAD')) {
+          const index = helicopterIndex++;
+          if (index) {
+            let radius = 70, angle = 0;
+            for (let h = 1; h < index; h++) {
+              angle += 70 / radius;
+              if (angle > Math.PI * 2) { radius += 70; angle -= Math.PI * 2; }
+            }
+            destination = { x: x + dsin(angle) * radius, y: y + dcos(angle) * radius };
+          }
+        } else {
+          destination = this.grid.adjustDestination(x, y, this.pathUnit(o)) ?? destination;
+          const fp = this.footprintOf(o);
+          this.grid.markGoal(destination.x, destination.y, fp.r, fp.center, o.id);
+        }
+        this.setOrder(o, { kind: 'move', ...destination, attackMove });
+      }
+      return;
+    }
+    const infantry = units.filter((o) => o.template.kindOf.has('INFANTRY'));
+    const vehicles = units.filter((o) => o.template.kindOf.has('VEHICLE') && !this.locomotorOf(o)?.air && !o.template.kindOf.has('CLIFF_JUMPER'));
+    const ground = [...infantry, ...vehicles];
+    const spread = dist2(Math.min(...units.map((o) => o.x)), Math.min(...units.map((o) => o.y)), Math.max(...units.map((o) => o.x)), Math.max(...units.map((o) => o.y)));
+    const routes = new Map<number, Point[]>();
+    if (locked) {
+      const center = { x: units.reduce((sum, o) => sum + o.x, 0) / units.length, y: units.reduce((sum, o) => sum + o.y, 0) / units.length };
+      const lead = [...units].sort((a, b) => dist2(a.x, a.y, center.x, center.y) - dist2(b.x, b.y, center.x, center.y) || a.id - b.id)[0]!;
+      const path = [{ x: lead.x, y: lead.y }, ...this.grid.findPath(lead.x, lead.y, x, y, 40000, undefined, 6)];
+      const end = path.length > 1 ? path.at(-1)! : { x, y };
+      const first = path.findIndex((p) => dist2(p.x, p.y, lead.x, lead.y) > 60 ** 2);
+      let last = -1;
+      path.forEach((p, i) => { if (dist2(p.x, p.y, end.x, end.y) > 60 ** 2) last = i; });
+      const corners = first >= 0 && first < last ? path.slice(first, last + 1) : [];
+      for (const o of units) {
+        const offset = o.formation!;
+        routes.set(o.id, [...corners, end].map((p) => ({ x: p.x + offset.x, y: p.y + offset.y })));
+      }
+    } else {
+      for (const o of units) o.formation = undefined;
+    }
+    // Default/AIData.ini overrides the engine's four-vehicle default with three.
+    if (!queued && !locked && (infantry.length >= 3 || vehicles.length >= 3) && ground.length &&
+      (ground.every((o) => dist2(o.x, o.y, x, y) >= 100 ** 2) || spread > 500 ** 2)) {
+      const center = { x: units.reduce((sum, o) => sum + o.x, 0) / units.length, y: units.reduce((sum, o) => sum + o.y, 0) / units.length };
+      const lead = [...ground].sort((a, b) => dist2(a.x, a.y, center.x, center.y) - dist2(b.x, b.y, center.x, center.y) || a.id - b.id)[0]!;
+      const path = [{ x: lead.x, y: lead.y }, ...this.grid.findPath(lead.x, lead.y, x, y, 40000, undefined, 6)];
+      if (path.length > 1) for (const [group, isInfantry] of [[infantry, true], [vehicles, false]] as const) {
+        if (group.length < 3 || (isInfantry && group.some((o) => o.template.kindOf.has('MOB_NEXUS')))) continue;
+        const members: GroupMember[] = group.map((o) => {
+          const priority = this.locomotorOf(o)?.block.get('GroupMovementPriority')?.trim().toUpperCase();
+          return { id: o.id, x: o.x, y: o.y, priority: priority === 'MOVES_FRONT' ? 0 : priority === 'MOVES_BACK' ? -2 : -1 };
+        });
+        for (const [id, route] of columnPaths(members, path, isInfantry)) routes.set(id, route);
+      }
+    }
+    // Units not assigned a column use the nearest remaining member as their anchor.
+    const anchor = nearest.find((o) => !routes.has(o.id)) ?? nearest[0]!;
+    for (const o of nearest) {
+      if (!attackMove) this.delayAcquisitionForStealth(o);
+      const route = routes.get(o.id);
+      const dx = o.x - anchor.x, dy = o.y - anchor.y;
+      const geometry = o.template.geometry;
+      const radius = geometry.box ? dhypot(geometry.major, geometry.minor) : geometry.major;
+      const offsetScale = Math.min(1, 6 * radius / (dhypot(dx, dy) || 1));
+      const destination = route?.at(-1) ?? { x: x + dx * offsetScale, y: y + dy * offsetScale };
+      const tx = destination.x, ty = destination.y;
+      if (queued && o.order.kind === 'move') {
+        if ((o.waypoints?.length ?? 0) < 64) (o.waypoints ??= []).push({ x: tx, y: ty });
+      } else {
+        this.setOrder(o, { kind: 'move', x: tx, y: ty, attackMove, speedCap: groupSpeed });
+        if (route) {
+          const adjusted = this.grid.adjustDestination(tx, ty, this.pathUnit(o)) ?? destination;
+          o.path = [...route.slice(0, -1), adjusted];
+          o.pathStart = { x: o.x, y: o.y };
+          o.pathGoal = destination;
+          o.goalPos = adjusted;
+          o.pathFrame = this.frame;
+          const fp = this.footprintOf(o);
+          this.grid.markGoal(adjusted.x, adjusted.y, fp.r, fp.center, o.id);
+        }
+      }
+    }
+  }
+
+  /** AIGroup gives a retreating/stopped stealth unit time to hide before firing again. */
+  private delayAcquisitionForStealth(o: GameObject): void {
+    const stealth = this.stealthRules(o);
+    if (!stealth || !o.stealthEnabled || !o.template.autoAcquire || o.stealthed || o.detectedUntil > this.frame || o.template.autoAcquireStealthed || o.stealthGrantedByPower) return;
+    o.autoAcquireAfter = this.frame + stealth.delayFrames + Math.floor(this.rng.next() * (SIM_HZ + 1));
   }
 
   private setOrder(o: GameObject, order: Order): void {
+    o.airAttackApproach = undefined;
+    if (order.kind === 'idle' && o.waypoints?.length && !o.containedIn) {
+      const next = o.waypoints.shift()!;
+      order = { kind: 'move', x: next.x, y: next.y, attackMove: false };
+    }
+    if (o.jet) o.jet.guardOrder = undefined;
     o.order = order;
+    o.idleSince = undefined;
     o.path = [];
     o.pathGoal = undefined;
     o.goalPos = undefined;
     o.stuck = false;
     o.blockedFrames = 0;
-    if (order.kind === 'idle') {
+    if (order.kind === 'idle' || order.kind === 'unload') {
       // Aircraft hold (hover or circle) where they went idle.
       o.holdX = o.x;
       o.holdY = o.y;
@@ -1547,7 +1814,7 @@ export class Game {
    * IGNORE_STEALTHED): the result code plus the objects that caused a failure, which the client
    * marks with a red bib like TheTerrainVisual->addFactionBib.
    */
-  placementCheck(t: ThingTemplate, x: number, y: number, angle: number, builder?: GameObject): { code: string; blockers: GameObject[] } {
+  placementCheck(t: ThingTemplate, x: number, y: number, angle: number, builder?: GameObject, visible?: (o: GameObject) => boolean): { code: string; blockers: GameObject[] } {
     const fail = (code: string, blocker?: GameObject): { code: string; blockers: GameObject[] } => ({ code, blockers: blocker ? [blocker] : [] });
     if (x < 0 || y < 0 || x > this.map.playableWidth || y > this.map.playableHeight) return fail('RESTRICTED_TERRAIN');
     const g = t.geometry;
@@ -1555,6 +1822,7 @@ export class Game {
     const rel = (o: GameObject): 'allies' | 'enemies' | 'neutral' => (o.owner === owner && owner >= 0 ? 'allies' : o.owner < 0 || owner < 0 ? 'neutral' : this.isEnemy({ owner } as GameObject, o) ? 'enemies' : 'allies');
     // isLocationClearOfObjects, part 1: whatever overlaps the footprint itself.
     for (const o of this.objects) {
+      if (visible && !visible(o)) continue;
       if (o.dead || o.containedIn || o.template.kindOf.has('PROJECTILE')) continue;
       if (!geomCollides(x, y, angle, g.box, g.major, g.minor, o.x, o.y, o.angle, o.template.geometry.box, o.template.geometry.major, o.template.geometry.minor)) continue;
       const r = rel(o);
@@ -1563,7 +1831,7 @@ export class Game {
       const k = o.template.kindOf;
       if (k.has('SHRUBBERY') || k.has('CLEARED_BY_BUILD') || k.has('MINE') || k.has('INERT')) continue;
       if (k.has('IMMOBILE') || o.template.isStructure) return fail('OBJECTS_IN_THE_WAY', o);
-      if (o.disabledUntil > this.frame) return fail('OBJECTS_IN_THE_WAY', o);
+      if (this.isDisabled(o)) return fail('OBJECTS_IN_THE_WAY', o);
       if (builder && r === 'enemies') return fail('OBJECTS_IN_THE_WAY', o);
     }
     // Part 2: nearby structures, each footprint grown by FactoryExtraBibWidth, and factory exit lanes.
@@ -1578,6 +1846,7 @@ export class Game {
     const myExitY = y + s * (g.major + myExit / 2);
     const myExitMin = g.box ? g.minor : g.major;
     for (const o of this.objects) {
+      if (visible && !visible(o)) continue;
       if (o.dead || !o.template.isStructure) continue;
       if (dist2(o.x, o.y, x, y) > (range + this.radiusOf(o)) ** 2) continue;
       const r = rel(o);
@@ -1607,6 +1876,7 @@ export class Game {
       let closest: GameObject | undefined;
       let best = (dhypot(g.major, g.box ? g.minor : 0) + border * 2) ** 2;
       for (const o of this.objects) {
+      if (visible && !visible(o)) continue;
         if (o.dead || !o.template.kindOf.has('SUPPLY_SOURCE')) continue;
         const d = dist2(o.x, o.y, x, y) - this.radiusOf(o) ** 2;
         if (d < best) {
@@ -1755,14 +2025,24 @@ export class Game {
   // Per-object behaviour
   // ---------------------------------------------------------------------------------------
 
+  isDisabled(o: GameObject, includePower = true): boolean {
+    const p = this.players[o.owner];
+    if (includePower && o.template.kindOf.has('POWERED') && p && p.energyConsumed > p.energyProduced) return true;
+    return o.disabledUntil > this.frame || !!o.unmanned || (!!o.subdualDamage && o.subdualDamage >= o.maxHealth);
+  }
+
   private updateObject(o: GameObject): void {
+    if (o.subdualDamage && this.frame >= (o.subdualHealAt ?? 0)) {
+      o.subdualDamage = Math.max(0, o.subdualDamage - (o.template.subdual?.healAmount ?? 0));
+      o.subdualHealAt = this.frame + (o.template.subdual?.healFrames ?? 1);
+    }
     o.moving = false;
     if (o.sell) {
       // Being sold: nothing else happens until it is gone.
       this.updateSelling(o);
       return;
     }
-    if (o.tempBonus && this.frame * 2 + 1 >= o.tempBonus.until) {
+    if (o.tempBonus && this.frame * ENGINE_FRAMES_PER_TICK + 1 >= o.tempBonus.until) {
       o.bonusFlags.delete(o.tempBonus.flag);
       o.tempBonus = undefined;
     }
@@ -1818,8 +2098,8 @@ export class Game {
     if (o.dshroud && o.dshroud.state !== 'sleeping') this.updateDynamicShroud(o);
     if (o.template.techBuilding) this.updateTechBuilding(o);
     if (o.template.fireWhenDamaged) this.fireWhenDamaged(o, o.template.fireWhenDamaged.continuous);
-    if (o.template.weaponBonusPulse && this.frame * 2 + 1 >= o.bonusPulseAt) this.pulseWeaponBonus(o);
-    if (o.radar?.extendDoneAt && this.frame * 2 + 1 > o.radar.extendDoneAt) {
+    if (o.template.weaponBonusPulse && this.frame * ENGINE_FRAMES_PER_TICK + 1 >= o.bonusPulseAt) this.pulseWeaponBonus(o);
+    if (o.radar?.extendDoneAt && this.frame * ENGINE_FRAMES_PER_TICK + 1 > o.radar.extendDoneAt) {
       // RadarUpdate::update: the dish is out.
       o.radar.extendDoneAt = 0;
       o.modelFlags.delete('RADAR_EXTENDING');
@@ -1829,7 +2109,7 @@ export class Game {
     if (o.spy.length && o.built >= 1) this.updateSpyVision(o);
     if (o.template.container?.kind === 'tunnel' && o.built >= 1) this.healTunnel(o);
     if (o.template.container?.kind === 'heal' && o.passengers.length) this.healContained(o);
-    if (o.template.countermeasures && o.upgrades.has(o.template.countermeasures.upgrade)) this.updateCountermeasures(o);
+    if (o.template.countermeasures && !this.isDisabled(o) && o.upgrades.has(o.template.countermeasures.upgrade)) this.updateCountermeasures(o);
     if (o.template.pointDefense && o.built >= 1 && !o.containedIn) this.updatePointDefense(o);
     const t = o.template;
     if (o.dieAt && this.frame >= o.dieAt) {
@@ -1837,9 +2117,20 @@ export class Game {
       return;
     }
     t.periodicWeapons.forEach((p, i) => {
+      if (o.built < 1 || this.isDisabled(o) || (p.exclusiveDelayFrames > 0 && this.frame < o.lastFireFrame + p.exclusiveDelayFrames)) return;
       if (this.frame >= o.nextPeriodicFire[i]!) {
-        this.detonate(p.weapon, o.owner, o.x, o.y, o.id);
-        o.nextPeriodicFire[i] = this.frame + Math.max(1, p.weapon.delayFrames);
+        // Weapon constructor suppresses initial FX while an overlapping explosion plays.
+        const weapon = this.frame < o.bornFrame + (p.weapon.suspendFxFrames ?? 0)
+          ? { ...p.weapon, fireFx: undefined, detonationFx: undefined }
+          : p.weapon;
+        this.detonate(weapon, o.owner, o.x, o.y, o.id);
+        let delay = p.weapon.delayFrames;
+        if (p.weapon.clipSize > 0 && --o.periodicClips[i]! <= 0) {
+          o.periodicClips[i] = p.weapon.clipSize;
+          delay = p.weapon.autoReload === 'YES' ? p.weapon.clipReloadFrames : Number.MAX_SAFE_INTEGER;
+        }
+        const rate = Math.max(0.01, this.bonusOf(o, p.weapon).rate);
+        o.nextPeriodicFire[i] = this.frame + Math.max(1, Math.floor(delay / rate));
       }
     });
     if (t.firestorm) {
@@ -1855,7 +2146,7 @@ export class Game {
       this.updateStuck(o);
       return;
     }
-    if (o.disabledUntil > this.frame) {
+    if (this.isDisabled(o)) {
       // OCLUpdate: a disabled creator's timer is pushed back.
       if (o.oclNext) o.oclNext++;
       return;
@@ -1866,6 +2157,10 @@ export class Game {
     }
     if (o.hijacking) {
       this.updateHijacker(o);
+      return;
+    }
+    if (o.rappel) {
+      this.updateRappel(o);
       return;
     }
     if (o.para) {
@@ -1898,7 +2193,7 @@ export class Game {
       if (t.autoDeposit) this.updateAutoDeposit(o);
       if (t.missileLauncher && o.owner >= 0) this.updateMissileSilo(o);
       if (t.oclUpdate) this.updateOclTimer(o);
-      if (t.parking) this.updateAirfieldDoors(o);
+      if (t.parking) { this.updateAirfieldDoors(o); this.updateAirfieldHealing(o); }
       if (t.demoTrap) this.updateDemoTrap(o);
       if (o.dead) return;
       if (o.queue.length > 0) {
@@ -1915,6 +2210,7 @@ export class Game {
     if (o.moveAway && this.updateMoveAway(o)) {
       return;
     }
+    if (o.template.chinook && this.updateHelicopterBoarding(o)) return;
     switch (o.order.kind) {
       case 'idle':
         this.updateIdle(o);
@@ -1925,11 +2221,20 @@ export class Game {
       case 'attack':
         this.updateAttack(o, o.order);
         break;
+      case 'guard':
+        this.updateGuard(o, o.order);
+        break;
       case 'construct':
         this.updateConstruct(o, o.order);
         break;
       case 'gather':
         this.updateGather(o, o.order);
+        break;
+      case 'combatDrop':
+        this.updateCombatDrop(o, o.order);
+        break;
+      case 'unload':
+        this.updateUnload(o);
         break;
       case 'enter':
         this.updateEnter(o, o.order);
@@ -1959,6 +2264,7 @@ export class Game {
     this.updateTurret(o);
     if (!o.moving && !this.locomotorOf(o)?.air) {
       o.speed = 0;
+      o.groundReverse = false;
     }
   }
 
@@ -1971,12 +2277,12 @@ export class Game {
     if (t.dead || t.containedIn || t.id === o.id || !this.canSee(o, t)) {
       return false;
     }
-    const enemy = t.owner >= 0 && t.owner !== o.owner;
+    const enemy = t.owner >= 0 && !this.allied(t.owner, o.owner);
     const vehicle = t.template.kindOf.has('VEHICLE');
     switch (ab.kind) {
       case 'SPECIAL_INFANTRY_CAPTURE_BUILDING':
       case 'SPECIAL_BLACKLOTUS_CAPTURE_BUILDING':
-        return t.owner !== o.owner && t.built >= 1 && t.template.kindOf.has('CAPTURABLE');
+        return (t.owner < 0 || enemy) && t.built >= 1 && t.template.kindOf.has('CAPTURABLE');
       case 'SPECIAL_HACKER_DISABLE_BUILDING':
         return enemy && t.template.isStructure && t.built >= 1;
       case 'SPECIAL_BLACKLOTUS_DISABLE_VEHICLE_HACK':
@@ -2066,7 +2372,7 @@ export class Game {
         this.turnToward(o, datan2(t!.y - o.y, t!.x - o.x));
         if (--order.timer <= 0) {
           this.triggerAbility(o, ab, t!);
-          this.powers.markTriggered(o, ab.power);
+          this.powers.markTriggered(o, ab.power, t!.x, t!.y);
           if (ab.persistentPrepFrames > 0 && this.abilityTargetValid(o, ab, t!)) {
             order.timer = ab.persistentPrepFrames;
           } else {
@@ -2229,7 +2535,7 @@ export class Game {
    */
   private checkBoobyTrap(t: GameObject, victim: GameObject | undefined): boolean {
     const trap = this.boobyTrapOn(t);
-    if (!trap || (victim && victim.owner === trap.owner)) {
+    if (!trap || (victim && this.allied(victim.owner, trap.owner))) {
       return false;
     }
     const g = trap.template.geometryDamage!;
@@ -2240,13 +2546,36 @@ export class Game {
   }
 
   /** Building capture: the structure (and its production) now belongs to `owner`. */
-  capture(t: GameObject, owner: number): void {
+  capture(t: GameObject, owner: number, announce = true): void {
     const from = t.owner;
-    const refund = t.queue.reduce((sum, q) => sum + q.cost, 0);
-    const previous = this.players[from];
-    if (previous) previous.money += refund;
-    t.queue = [];
+    this.cancelProduction(t);
+    if (from !== owner) this.captureContainer(t, owner);
     t.owner = owner;
+    if (from !== owner) {
+      // Object::defect / ParkingPlaceBehavior::defectAllParkedUnits: aircraft in a
+      // parking or runway sequence follow the airfield; freely flying aircraft do not.
+      for (const id of [...t.parkingSpaces]) {
+        const aircraft = this.get(id);
+        if (!aircraft?.jet || aircraft.dead) continue;
+        if (this.diesWithAirfield(aircraft)) {
+          this.capture(aircraft, owner, false);
+        } else if (aircraft.owner !== owner) {
+          this.releaseSpace(t, aircraft);
+          this.releaseRunway(t, aircraft);
+          aircraft.jet.space = -1;
+          if (aircraft.jet.airfield === t.id) aircraft.jet.airfield = 0;
+          if (aircraft.producer === t.id) aircraft.producer = 0;
+        }
+      }
+      // Mines retain their creator and regeneration state, but change allegiance now.
+      for (const mine of this.objects) {
+        if (!mine.dead && mine.mine?.producer === t.id) {
+          const previousOwner = mine.owner;
+          mine.owner = owner;
+          this.events.push({ t: 'captured', id: mine.id, from: previousOwner, to: owner });
+        }
+      }
+    }
     t.neutralHome = false;
     t.rally = undefined;
     this.setOrder(t, { kind: 'idle' });
@@ -2265,8 +2594,34 @@ export class Game {
         this.events.push({ t: 'cash', x: t.x, y: t.y, amount: deposit.captureBonus });
       }
     }
-    this.notice(owner, 'Building captured');
-    if (from >= 0) this.notice(from, 'Building lost to capture');
+    if (announce) {
+      this.notice(owner, t.template.isStructure ? 'Building captured' : 'Vehicle captured');
+      if (from >= 0) this.notice(from, t.template.isStructure ? 'Building lost to capture' : 'Vehicle lost to capture');
+    }
+  }
+
+  /** OverlordContain::onCapture transfers the add-on; TransportContain ejects its occupants. */
+  private captureContainer(o: GameObject, owner: number): void {
+    if (o.template.container?.overlord) {
+      for (const id of [...o.passengers]) {
+        const addon = this.get(id);
+        if (addon?.template.kindOf.has('PORTABLE_STRUCTURE')) this.capture(addon, owner, false);
+      }
+    } else if (o.template.kindOf.has('VEHICLE') || o.template.kindOf.has('PORTABLE_STRUCTURE')) {
+      if (o.passengers.length) this.evacuate(o);
+    }
+  }
+
+  /** ProductionUpdate::cancelAndRefundAllProduction, shared by death, sale and capture. */
+  private cancelProduction(o: GameObject): void {
+    const player = this.players[o.owner];
+    if (player) {
+      for (const item of o.queue) {
+        player.money += item.cost;
+        if (item.upgrade?.type === 'PLAYER') player.researching.delete(item.upgrade.name);
+      }
+    }
+    o.queue = [];
   }
 
   /**
@@ -2285,11 +2640,11 @@ export class Game {
       o.spawnOneShot = s.oneShot ? s.count : -1;
       o.spawnActive = !(s.oneShot && o.rebuilt);
     }
-    o.spawnWait -= 2;
+    o.spawnWait -= ENGINE_FRAMES_PER_TICK;
     if (o.spawnWait > 0) return;
     o.spawnWait += 15;
     if (!o.spawnActive || o.owner < 0) return;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     for (let i = 0; i < o.spawnTimes.length; ) {
       if (now > o.spawnTimes[i]! && this.createSpawn(o)) o.spawnTimes.splice(i, 1);
       else i++;
@@ -2376,7 +2731,7 @@ export class Game {
       return;
     }
     if (o.demoScan > 0) {
-      o.demoScan -= 2;
+      o.demoScan -= ENGINE_FRAMES_PER_TICK;
       return;
     }
     if (o.demoSlot === d.manualSlot) return;
@@ -2389,6 +2744,7 @@ export class Game {
         if (!d.friendlyDetonation) return;
         continue;
       }
+      if (this.weaponsOf(other).primary?.damageType === 'DISARM') continue;
       if (this.isAirborne(other) || other.z > this.groundZ(other) + 1) continue;
       this.kill(o);
       return;
@@ -2626,7 +2982,7 @@ export class Game {
         continue;
       }
       if (v.template.isStructure && v.owner < 0) continue;
-      if (e.spareAllies && v.owner === o.owner) continue;
+      if (e.spareAllies && this.allied(v.owner, o.owner)) continue;
       v.disabledUntil = Math.max(v.disabledUntil, this.frame + e.disabledFrames);
       v.empUntil = Math.max(v.empUntil, this.frame + e.disabledFrames);
     }
@@ -2639,16 +2995,17 @@ export class Game {
    */
   private updateGrantStealth(o: GameObject): boolean {
     const g = o.template.grantStealth!;
-    const radius = Math.min(g.final, g.start + g.rate * 2 * (this.frame - o.bornFrame + 1));
+    const radius = Math.min(g.final, g.start + g.rate * ENGINE_FRAMES_PER_TICK * (this.frame - o.bornFrame + 1));
     const r2 = radius * radius;
     for (const u of this.objects) {
-      if (u === o || u.dead || u.owner !== o.owner || dist2(u.x, u.y, o.x, o.y) > r2) continue;
+      if (u === o || u.dead || !this.allied(u.owner, o.owner) || dist2(u.x, u.y, o.x, o.y) > r2) continue;
       if (!g.kinds.some((k) => u.template.kindOf.has(k)) || !u.template.stealth) continue;
       u.stealthEnabled = true;
       u.stealthDelay = 0;
+      u.stealthGrantedByPower = true;
       for (const id of u.passengers) {
         const rider = this.get(id);
-        if (rider?.template.stealth) rider.stealthEnabled = true;
+        if (rider?.template.stealth) { rider.stealthEnabled = true; rider.stealthGrantedByPower = true; }
       }
     }
     if (radius < g.final) return false;
@@ -2672,7 +3029,7 @@ export class Game {
       const riders = [...this.passengersOf(at)].map((id) => this.get(id)).filter((u): u is GameObject => u !== undefined && !u.dead);
       if (ow) {
         this.evacuate(at);
-        for (const u of riders) this.damage(u, 100, ow.damageType, p.owner, p.shooter, ow.deathType);
+        for (const u of riders) this.damage(u, 100, ow.damageType, p.owner, p.shooter, ow.deathType, ow.damageStatus);
       } else {
         for (const u of riders) this.kill(u, 'NORMAL');
       }
@@ -2681,6 +3038,36 @@ export class Game {
     if (bb.fx) this.events.push({ t: 'fx', fx: bb.fx, x: fx.x, y: fx.y, z: fx.z });
     const sw = this.templates.weapon(bb.shockwave);
     if (sw) this.detonate(sw, p.owner, fx.x, fx.y, p.shooter);
+  }
+
+  /** NeutronBlastBehavior::onDie uses center distance and clears actual passengers, including tunnels. */
+  private neutronBlast(blast: NonNullable<ThingTemplate['neutronBlast']>, owner: number, x: number, y: number): void {
+    for (const o of [...this.objects]) {
+      if (o.dead || o.containedIn || dist2(x, y, o.x, o.y) > blast.radius ** 2) continue;
+      if (!blast.allies && this.allied(owner, o.owner)) continue;
+      const kinds = o.template.kindOf;
+      if (!blast.air && (kinds.has('AIRCRAFT') || this.isAirborneTarget(o))) continue;
+      if (kinds.has('INFANTRY')) { this.kill(o); continue; }
+      for (const id of [...this.passengersOf(o)]) {
+        const passenger = this.get(id);
+        if (passenger) this.kill(passenger);
+      }
+      if (!o.dead && kinds.has('VEHICLE') && !kinds.has('DRONE')) {
+        if (kinds.has('CLIFF_JUMPER')) this.kill(o);
+        else this.makeUnmanned(o);
+      }
+    }
+  }
+
+  private makeUnmanned(o: GameObject): void {
+    o.unmanned = true;
+    this.cancelProduction(o);
+    this.captureContainer(o, -1);
+    o.waypoints = undefined;
+    this.setOrder(o, { kind: 'idle' });
+    const from = o.owner;
+    o.owner = -1;
+    this.events.push({ t: 'captured', id: o.id, from, to: -1 });
   }
 
   /** LeafletDropBehavior::doDisableAttack: enemy infantry and vehicles in range stop fighting. */
@@ -2725,7 +3112,7 @@ export class Game {
     const s = o.spectre!;
     const d = o.template.spectre!;
     const loco = this.locomotorOf(o);
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     if (s.status === 'departing') {
       if (loco) this.fly(o, loco, s.exitX, s.exitY, 10);
       if (o.x < -50 || o.y < -50 || o.x > this.map.playableWidth + 50 || o.y > this.map.playableHeight + 50) this.kill(o, 'REMOVED', true);
@@ -2772,12 +3159,12 @@ export class Game {
     const gw = gat?.primary;
     let victim: GameObject | undefined;
     // Engine: frame % HowitzerFiringRate < 1, checked on both engine frames of this sim frame.
-    const tick = (this.frame * 2) % d.howitzerRate === 0 || (this.frame * 2 + 1) % d.howitzerRate === 0;
+    const tick = (this.frame * ENGINE_FRAMES_PER_TICK) % d.howitzerRate < ENGINE_FRAMES_PER_TICK;
     if (tick) {
       [s.sx, s.sy] = [s.rx, s.ry];
       let best = Infinity;
       for (const e of this.objects) {
-        if (e.dead || e.containedIn || !this.isEnemy(o, e) || !this.canSee(o, e) || e.template.immortal || e.mine) continue;
+        if (e.dead || e.containedIn || !this.appearsEnemy(o, e) || !this.canSee(o, e) || e.template.immortal || e.mine) continue;
         const dd = dist2(e.x, e.y, s.rx, s.ry);
         const reach = d.reticle + this.radiusOf(e);
         if (dd > reach * reach || dd >= best) continue;
@@ -2798,7 +3185,7 @@ export class Game {
     }
     // The gattling fires every DelayBetweenShots, walking its aim toward the target.
     if (gw && now >= s.gatNext) {
-      s.gatNext = now + Math.max(1, Math.round(gw.delayFrames * 2));
+      s.gatNext = now + Math.max(1, Math.round(gw.delayFrames * ENGINE_FRAMES_PER_TICK));
       const dx = s.sx - s.gx;
       const dy = s.sy - s.gy;
       const dl = dhypot(dx, dy);
@@ -2822,22 +3209,25 @@ export class Game {
   launchNeutron(source: GameObject, w: WeaponTemplate, x: number, y: number): void {
     const t = w.projectile ? this.templates.thing(w.projectile) : undefined;
     if (!t?.neutron) return;
-    const m = this.spawn(t, source.owner, source.x, source.y, source.angle, 1);
+    // NeutronMissileUpdate::doLaunch attaches to the open silo's pristine launch bone.
+    const offset = this.templates.bone(source.template.name, 'launch.primary.0') ?? [0, 0, 0];
+    const c = dcos(source.angle), s = dsin(source.angle);
+    const m = this.spawn(t, source.owner, source.x + offset[0] * c - offset[1] * s, source.y + offset[0] * s + offset[1] * c, source.angle, 1);
     const ground = terrainHeight(this.map, x, y);
-    m.z = terrainHeight(this.map, source.x, source.y) + 10;
+    m.z = source.z + offset[2];
     m.neutron = {
       vx: 0, vy: 0, vz: 0, dx: 0, dy: 0, dz: 1,
       noTurnLeft: t.neutron.initialDist,
       tx: x, ty: y, tz: ground, ix: x, iy: y, iz: ground + t.neutron.targetAbove,
       reached: t.neutron.targetAbove <= 0,
-      launch: this.frame * 2, h0: m.z, exhaust: w.exhaust,
+      launch: this.frame * ENGINE_FRAMES_PER_TICK, h0: m.z, exhaust: w.exhaust,
     };
     // NeutronMissileUpdate DeliveryDecal: the target ring until the missile comes down.
     const nmu = t.block.modules('NeutronMissileUpdate')[0];
     const ring = nmu?.blocks('DeliveryDecal')[0]?.block;
     if (ring) this.events.push({ t: 'decal', owner: source.owner, x, y, radius: nmu!.num('DeliveryDecalRadius', 0), decal: ring, frames: 0, whileId: m.id });
-    if (t.neutron.launchFx) this.events.push({ t: 'fx', fx: t.neutron.launchFx, x: m.x, y: m.y, z: m.z });
-    if (t.neutron.ignitionFx) this.events.push({ t: 'fx', fx: t.neutron.ignitionFx, x: m.x, y: m.y, z: m.z });
+    if (t.neutron.launchFx) this.events.push({ t: 'fx', fx: t.neutron.launchFx, owner: m.owner, x: m.x, y: m.y, z: m.z });
+    if (t.neutron.ignitionFx) this.events.push({ t: 'fx', fx: t.neutron.ignitionFx, owner: m.owner, x: m.x, y: m.y, z: m.z });
   }
 
   /**
@@ -2850,8 +3240,8 @@ export class Game {
   private updateNeutron(o: GameObject): void {
     const n = o.neutron!;
     const d = o.template.neutron!;
-    for (let sub = 0; sub < 2; sub++) {
-      const now = this.frame * 2 + sub;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+      const now = this.frame * ENGINE_FRAMES_PER_TICK + sub;
       if (!n.reached) {
         const r = Math.max(4, this.radiusOf(o));
         if ((o.x - n.ix) ** 2 + (o.y - n.iy) ** 2 + (o.z - n.iz) ** 2 <= r * r) {
@@ -2910,7 +3300,7 @@ export class Game {
   private startNuke(o: GameObject): void {
     const b = o.template.nukeBlast;
     if (!b) return;
-    const start = this.frame * 2;
+    const start = this.frame * ENGINE_FRAMES_PER_TICK;
     if (b.fx) this.events.push({ t: 'fx', fx: b.fx, x: o.x, y: o.y, z: o.z });
     const lo = Math.floor(0.35 * b.destructionFrames);
     const hi = Math.floor(0.65 * b.destructionFrames);
@@ -2928,7 +3318,7 @@ export class Game {
    */
   private updateNukes(): void {
     if (!this.nukes.length) return;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     for (const k of this.nukes) {
       const b = k.template.nukeBlast!;
       b.blasts.forEach((bl, i) => {
@@ -2966,8 +3356,8 @@ export class Game {
     const l = o.template.missileLauncher!;
     const p = this.templates.specialPower(l.power);
     if (!p || !this.powers.available(o, l.power)) return;
-    const now = this.frame * 2 + 1;
-    const ready = this.powers.readyFrame(o, p) * 2;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK;
+    const ready = this.powers.readyFrame(o, p) * ENGINE_FRAMES_PER_TICK;
     if (o.siloTimeout && now > o.siloTimeout) this.setSiloState(o, o.siloNext);
     if (o.siloState !== 'open' && now >= ready) this.setSiloState(o, 'open');
     else if (o.siloState === 'closed' && now >= ready - l.openFrames) this.setSiloState(o, 'opening');
@@ -2976,7 +3366,7 @@ export class Game {
   /** MissileLauncherBuildingUpdate::switchToState. */
   setSiloState(o: GameObject, s: GameObject['siloState']): void {
     const l = o.template.missileLauncher!;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK;
     for (const f of ['DOOR_1_OPENING', 'DOOR_1_WAITING_OPEN', 'DOOR_1_WAITING_TO_CLOSE', 'DOOR_1_CLOSING']) o.modelFlags.delete(f);
     o.siloTimeout = 0;
     const fx = (name: string | undefined): void => {
@@ -2984,6 +3374,9 @@ export class Game {
     };
     if (s === 'opening') {
       o.modelFlags.add('DOOR_1_OPENING');
+      const power = this.templates.specialPower(l.power);
+      o.siloTimeout = power ? this.powers.readyFrame(o, power) * ENGINE_FRAMES_PER_TICK - 1 : now + l.openFrames;
+      o.siloNext = 'open';
       fx(l.fx.opening);
     } else if (s === 'open') {
       o.modelFlags.add('DOOR_1_WAITING_OPEN');
@@ -2996,13 +3389,14 @@ export class Game {
     } else if (s === 'closing') {
       o.modelFlags.add('DOOR_1_CLOSING');
       const p = this.templates.specialPower(l.power);
-      const delta = p ? this.powers.readyFrame(o, p) * 2 - now : l.closeFrames * 2;
+      const delta = p ? this.powers.readyFrame(o, p) * ENGINE_FRAMES_PER_TICK - now : l.closeFrames * 2;
       o.siloTimeout = now + Math.min(l.closeFrames, Math.floor(delta / 2));
       o.siloNext = 'closed';
       fx(l.fx.closing);
     } else {
       fx(l.fx.closed);
     }
+    o.siloAnimationFrames = Math.max(0, o.siloTimeout - now);
     o.siloState = s;
   }
 
@@ -3026,7 +3420,7 @@ export class Game {
   private updateBomb(o: GameObject): void {
     const d = o.template.dropBomb!;
     const b = o.bomb!;
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       const ground = terrainHeight(this.map, o.x, o.y);
       if (d.correction !== undefined && o.z - ground > 10) {
         o.x = b.tx * (1 - d.correction) + o.x * d.correction;
@@ -3065,7 +3459,7 @@ export class Game {
     const p = o.para!;
     const chute = this.get(p.chute);
     const openDist = chute?.template.parachuteOpenDist ?? 25;
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       if (!p.open && p.startZ - o.z >= openDist) {
         p.open = true;
         o.modelFlags.delete('FREEFALL');
@@ -3183,7 +3577,7 @@ export class Game {
   /** Plays one of the object's UnitSpecificSounds (Deploy, Undeploy, ...) where it stands. */
   private unitSound(o: GameObject, key: string): void {
     const event = o.template.block.blocks('UnitSpecificSounds')[0]?.block.get(key)?.trim();
-    if (event) this.events.push({ t: 'sound', event, x: o.x, y: o.y, z: o.z });
+    if (event) this.events.push({ t: 'sound', event, x: o.x, y: o.y, z: o.z, owner: o.owner });
   }
 
   /** DeployStyleAIUpdate::setMyState: timers and the UNPACKING / DEPLOYED / PACKING conditions. */
@@ -3212,7 +3606,7 @@ export class Game {
     const m = this.get(o.spawner);
     o.spawner = 0;
     if (!m || !m.template.spawn || !m.spawnIds.includes(o.id)) return;
-    m.spawnTimes.push(m.template.spawn.replaceFrames + this.frame * 2 + 1);
+    m.spawnTimes.push(m.template.spawn.replaceFrames + this.frame * ENGINE_FRAMES_PER_TICK + 1);
     m.spawnIds = m.spawnIds.filter((id) => id !== o.id);
     // AggregateHealth: the nexus is nothing without its mob.
     if (m.template.spawn.aggregateHealth && m.spawnIds.length === 0) this.kill(m, 'REMOVED', true);
@@ -3246,7 +3640,7 @@ export class Game {
    */
   private pulseWeaponBonus(o: GameObject): void {
     const w = o.template.weaponBonusPulse!;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     o.bonusPulseAt = now + w.delayFrames;
     const give = (u: GameObject): void => {
       const k = u.template.kindOf;
@@ -3294,7 +3688,7 @@ export class Game {
       major: o.template.geometry.major,
       minor: o.template.geometry.box ? o.template.geometry.minor : o.template.geometry.major,
       height: o.template.geometry.height,
-      startAt: this.frame * 2 + 1 + delay,
+      startAt: this.frame * ENGINE_FRAMES_PER_TICK + 1 + delay,
       integrity: d.integrity,
       decay: d.decay,
       weapon: d.crushWeapon ? this.templates.weapon(d.crushWeapon) : undefined,
@@ -3309,8 +3703,8 @@ export class Game {
   private updateTopples(): void {
     for (let i = this.topples.length - 1; i >= 0; i--) {
       const t = this.topples[i]!;
-      for (let sub = 0; sub < 2; sub++) {
-        if (this.frame * 2 + 1 + sub < t.startAt) continue;
+      for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+        if (this.frame * ENGINE_FRAMES_PER_TICK + 1 + sub < t.startAt) continue;
         t.velocity += 0.02 * (dsin(t.accumulated) * (1 - t.integrity));
         if (t.integrity > 0) t.integrity = Math.max(0, t.integrity * t.decay);
         t.accumulated += t.velocity;
@@ -3376,13 +3770,11 @@ export class Game {
    */
   private startSelling(o: GameObject): void {
     if (o.sell) return;
-    o.sell = { frame: this.frame * 2 + 1, percent: 99.9 };
+    o.sell = { frame: this.frame * ENGINE_FRAMES_PER_TICK + 1, percent: 99.9 };
     o.unselectable = true;
     this.setOrder(o, { kind: 'idle' });
     // ProductionUpdate::cancelAndRefundAllProduction.
-    const refund = o.queue.reduce((sum, q) => sum + q.cost, 0);
-    if (refund) this.players[o.owner]!.money += refund;
-    o.queue = [];
+    this.cancelProduction(o);
     // ContainModuleInterface::onSelling (a tunnel only empties when it is the last one).
     if (o.template.container?.kind !== 'tunnel' || this.tunnelsOf(o.owner, o).length === 0) this.evacuate(o);
     for (const id of o.parkingSpaces) {
@@ -3399,8 +3791,8 @@ export class Game {
    */
   private updateSelling(o: GameObject): void {
     const sell = o.sell!;
-    for (let sub = 0; sub < 2; sub++) {
-      if (this.frame * 2 + 1 + sub - sell.frame >= 45) sell.percent -= 100 / 90;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+      if (this.frame * ENGINE_FRAMES_PER_TICK + 1 + sub - sell.frame >= 45) sell.percent -= 100 / 90;
       if (sell.percent <= -50) {
         const player = this.players[o.owner];
         if (player) {
@@ -3437,8 +3829,8 @@ export class Game {
       return;
     }
     o.modelFlags.add('CAPTURED');
-    if (tb.pulseFx && tb.pulseFrames > 0 && (this.frame * 2) % tb.pulseFrames < 2) {
-      this.events.push({ t: 'fx', fx: tb.pulseFx, x: o.x, y: o.y, z: o.z });
+    if (tb.pulseFx && tb.pulseFrames > 0 && (this.frame * ENGINE_FRAMES_PER_TICK) % tb.pulseFrames < ENGINE_FRAMES_PER_TICK) {
+      this.events.push({ t: 'fx', fx: tb.pulseFx, owner: o.owner, x: o.x, y: o.y, z: o.z });
     }
   }
 
@@ -3453,7 +3845,7 @@ export class Game {
       shrinkStart: countdown - d.shrinkDelay,
       growStart,
       sustain: growStart - d.growTime,
-      doneAt: this.frame * 2 + 1 + countdown,
+      doneAt: this.frame * ENGINE_FRAMES_PER_TICK + 1 + countdown,
       range: 0,
       changeCountdown: 0,
     };
@@ -3467,8 +3859,8 @@ export class Game {
   private updateDynamicShroud(o: GameObject): void {
     const d = o.template.dynamicShroud!;
     const s = o.dshroud!;
-    for (let sub = 0; sub < 2 && s.state !== 'sleeping'; sub++) {
-      const now = this.frame * 2 + 1 + sub;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK && s.state !== 'sleeping'; sub++) {
+      const now = this.frame * ENGINE_FRAMES_PER_TICK + 1 + sub;
       if (s.countdown <= 0 || now > s.doneAt) s.state = 'done';
       else if (s.countdown <= s.shrinkStart) s.state = 'shrinking';
       else if (s.countdown <= s.sustain) s.state = 'sustaining';
@@ -3521,7 +3913,7 @@ export class Game {
   private updateMobMember(o: GameObject): void {
     const m = o.mob!;
     const d = o.template.mobMember!;
-    m.wait += 2;
+    m.wait += ENGINE_FRAMES_PER_TICK;
     if (m.wait < 16) return;
     m.wait = 0;
     const master = o.spawner ? this.get(o.spawner) : undefined;
@@ -3556,6 +3948,13 @@ export class Game {
       return;
     }
     m.crisis = 0;
+    if (master.order.kind === 'guard') {
+      if (o.order.kind !== 'guard' && !(o.order.kind === 'attack' && o.order.guard)) {
+        this.setOrder(o, { ...master.order });
+      }
+      return;
+    }
+    if (o.order.kind === 'guard' || (o.order.kind === 'attack' && o.order.guard)) this.setOrder(o, { kind: 'idle' });
     if (o.moving) {
       const seed = Math.floor(this.rng.next() * 11);
       if (seed === 1) m.set = 'wander';
@@ -3697,6 +4096,23 @@ export class Game {
       this.setOrder(o, { kind: 'move', x: o.x + dx, y: o.y + dy, attackMove: false });
       return;
     }
+    if (o.template.isDozer) {
+      o.idleSince ??= this.frame;
+      const ai = o.template.block.modules('DozerAIUpdate')[0] ?? o.template.block.modules('WorkerAIUpdate')[0];
+      if (ai && this.frame - o.idleSince >= Math.ceil(ai.num('BoredTime', 0) * SIM_HZ / 1000)) {
+        o.idleSince = this.frame;
+        let repair: GameObject | undefined;
+        let repairDistance = ai.num('BoredRange', 150) ** 2;
+        for (const t of this.objects) {
+          if (t.dead || t.containedIn || t.owner !== o.owner || !t.template.isStructure || t.built < 1 || t.health >= t.maxHealth) continue;
+          const distance = dist2(o.x, o.y, t.x, t.y);
+          if (distance < repairDistance) { repair = t; repairDistance = distance; }
+        }
+        if (repair && o.template.repairRate > 0) { this.setOrder(o, { kind: 'repair', target: repair.id }); return; }
+        const mine = this.nearestMine(o.x, o.y, ai.num('BoredRange', 150), (t) => this.isMine(t) && !t.masked && (t.owner < 0 || this.isEnemy(o, t)) && this.canSee(o, t) && !!this.weaponFor(o, t));
+        if (mine) { this.setOrder(o, { kind: 'attack', target: mine.id, auto: false }); return; }
+      }
+    }
     if (o.template.deploy) this.deployGate(o, false, false);
     const loco = this.locomotorOf(o);
     if (loco?.air && !o.containedIn) {
@@ -3706,10 +4122,12 @@ export class Game {
       return;
     }
     const primary = this.weaponsOf(o).primary;
+    const container = o.containedIn ? this.get(o.containedIn) : undefined;
+    if (o.stealthed && !o.template.autoAcquireStealthed && !o.stealthGrantedByPower && !(container?.template.container?.passengersFire || container?.passengersFire)) return;
     // The strategy center's gun (AutoChooseSources NONE) is its turret's: it only works while
     // Bombardment is up, firing that slot directly.
     const bombardment = o.plan?.status === 'active' && o.plan.applied === 1;
-    if (!primary || !o.template.autoAcquire || (o.plan && !bombardment) || (o.id + this.frame) % 5 !== 0) {
+    if (!primary || !o.template.autoAcquire || this.frame < (o.autoAcquireAfter ?? 0) || (o.plan && !bombardment) || (o.id + this.frame) % 5 !== 0) {
       return;
     }
     const lockedSlot = bombardment ? 0 : undefined;
@@ -3735,17 +4153,98 @@ export class Game {
     }
   }
 
+  /** Only units with the corresponding original command may be ordered to guard. */
+  canGuard(o: GameObject, mode: GuardMode = 'normal'): boolean {
+    const command = mode === 'normal' ? 'GUARD' : mode === 'withoutPursuit' ? 'GUARD_WITHOUT_PURSUIT' : mode === 'air' ? 'GUARD_FLYING_UNITS_ONLY' : undefined;
+    return !!command && !o.containedIn && !o.unselectable && !!this.locomotorOf(o) &&
+      this.templates.commandButtons(o.commandSet).some((b) => b.command === command);
+  }
+
+  /** AIGuardMachine::getStdGuardRange, including sight upgrades and battle plans. */
+  guardRange(o: GameObject): number {
+    return this.visionOf(o) * GUARD_INNER;
+  }
+
+  private guardTargetValid(o: GameObject, t: GameObject, guard: GuardOrder): boolean {
+    if (t.dead || t.containedIn || t.masked || t.mine || t.para || t.template.immortal || t.template.kindOf.has('PARACHUTE') || !this.appearsEnemy(o, t) || !this.canSee(o, t)) return false;
+    if (guard.mode === 'air' && !this.isAirborneTarget(t)) return false;
+    return o.template.block.bool('HijackGuard') ? this.canInfiltrate(o, t) : !!this.weaponFor(o, t);
+  }
+
+  /** Targets are measured from the guarded point, not from the pursuing unit. */
+  private guardChaseValid(o: GameObject, t: GameObject, guard: GuardOrder): boolean {
+    if (!this.guardTargetValid(o, t, guard)) return false;
+    const d2 = dist2(guard.x, guard.y, t.x, t.y);
+    if (d2 <= this.guardRange(o) ** 2) {
+      guard.chaseUntil = this.frame + GUARD_CHASE_FRAMES;
+      return true;
+    }
+    return guard.mode !== 'withoutPursuit' && d2 <= (this.visionOf(o) * GUARD_OUTER) ** 2 && this.frame < guard.chaseUntil;
+  }
+
+  private updateGuard(o: GameObject, guard: GuardOrder): void {
+    if (o.jet && this.outOfAmmo(o)) {
+      this.startReturn(o, o.jet);
+      return;
+    }
+    const returning = dist2(o.x, o.y, guard.x, guard.y) > 25 ** 2;
+    if (this.frame >= guard.nextScan && !this.outOfAmmo(o)) {
+      guard.nextScan = this.frame + (returning ? GUARD_RETURN_SCAN_FRAMES : GUARD_SCAN_FRAMES);
+      let best: GameObject | undefined;
+      let bestD = this.guardRange(o) ** 2;
+      for (const target of [...this.objects, ...this.projectiles.map((p) => this.projectileTarget(p))]) {
+        const d = dist2(guard.x, guard.y, target.x, target.y);
+        if (d < bestD && this.guardTargetValid(o, target, guard)) {
+          best = target;
+          bestD = d;
+        }
+      }
+      if (best) {
+        guard.chaseUntil = this.frame + GUARD_CHASE_FRAMES;
+        this.setOrder(o, o.template.block.bool('HijackGuard')
+          ? { kind: 'infiltrate', target: best.id, guard }
+          : { kind: 'attack', target: best.id, auto: false, guard });
+        return;
+      }
+    }
+    if (returning) {
+      if (o.template.deploy && !this.deployGate(o, true, false)) return;
+      this.moveToward(o, guard.x, guard.y, 20);
+    } else {
+      o.path = [];
+      if (o.template.deploy) this.deployGate(o, false, false);
+      const loco = this.locomotorOf(o);
+      if (loco?.air) {
+        o.holdX = guard.x;
+        o.holdY = guard.y;
+        this.holdAir(o, loco);
+      }
+    }
+  }
+
   private updateAttack(o: GameObject, order: Extract<Order, { kind: 'attack' }>): void {
-    const target = this.get(order.target);
+    let target = this.get(order.target);
+    if ((!target || target.masked) && order.clearing) {
+      const c = order.clearing;
+      target = this.nearestMine(c.x, c.y, c.range, (t) => t.owner === c.owner && this.isMine(t) && !t.masked && this.canSee(o, t) && !!this.weaponFor(o, t));
+      if (target) order.target = target.id;
+    }
+    if (order.guard && (!target || !this.guardChaseValid(o, target, order.guard))) {
+      this.endAttack(o, order);
+      return;
+    }
     // Laser-guided missiles lock the unit onto its SECONDARY weapon for this attack.
     // Laser-guided missiles and assists lock a slot (setWeaponLock) for the attack.
     const lockedSlot = order.lockedSlot ?? (order.secondaryLocked ? 1 : undefined);
     const set = this.weaponsOf(o);
     const locked = lockedSlot !== undefined ? [set.primary, set.secondary, set.tertiary][lockedSlot] : undefined;
-    const weapon = target && this.canSee(o, target) ? (locked ?? this.weaponFor(o, target)) : undefined;
+    const weapon = target && this.canSee(o, target) && (!order.auto || this.isUnfoggedAt(o.owner, target.x, target.y)) ? (locked ?? this.weaponFor(o, target)) : undefined;
     if (!target || !weapon || order.shotsLeft === 0) {
       this.endAttack(o, order);
       return;
+    }
+    if (weapon.damageType === 'DISARM' && !order.clearing) {
+      order.clearing = { x: target.x, y: target.y, owner: target.owner, range: weapon.continueAttackRange };
     }
     // RETURN_TO_BASE / NO clips don't refill in the field: an empty one ends the attack.
     if (weapon.clipSize > 0 && weapon.autoReload !== 'YES' && this.clipOf(o, this.slotOf(o, weapon)) <= 0) {
@@ -3868,9 +4367,9 @@ export class Game {
     }
   }
 
-  /** The current engine (30 Hz) frame: the last of the two engine frames this sim frame covers. */
+  /** The current engine (30 Hz) frame. */
   private get engineFrame(): number {
-    return this.frame * 2 + 1;
+    return this.frame * ENGINE_FRAMES_PER_TICK + 1;
   }
 
   /** FlammableUpdate::onDamage: flame damage within FlameDamageExpiration eats the ignition limit. */
@@ -4026,7 +4525,7 @@ export class Game {
         this.flares.delete(id);
         continue;
       }
-      for (let k = 0; k < 2; k++) {
+      for (let k = 0; k < ENGINE_FRAMES_PER_TICK; k++) {
         f.x += f.vx;
         f.y += f.vy;
         f.vx *= 0.9;
@@ -4071,6 +4570,7 @@ export class Game {
    * approaching ones by velocity; fire the laser whenever reloaded and the target is in range.
    */
   private updatePointDefense(o: GameObject): void {
+    if (this.isDisabled(o)) { o.pdCooldown = Math.max(0, o.pdCooldown - 1); return; }
     const pd = o.template.pointDefense!;
     const fireRange = pd.weapon.range;
     if (o.pdScanIn > 0) {
@@ -4099,19 +4599,12 @@ export class Game {
     const w = pd.weapon;
     this.events.push({ t: 'fire', id: o.id, weapon: w, slot: 'TERTIARY', tx: target.x, ty: target.y, tz: target.z, target: Math.max(0, o.pdTarget) });
     o.pdCooldown = w.delayFrames;
+    // The module timer uses the unmodified weapon delay; the temporary shot itself
+    // still computes source bonuses and target armor through Weapon::fireWeapon.
+    const damage = w.damage * this.bonusOf(o, w).damage;
     const id = o.pdTarget;
-    if (id < 0) {
-      const i = this.projectiles.findIndex((q) => q.id === -id);
-      const p = this.projectiles[i]!;
-      p.health -= w.damage;
-      if (p.health <= 0) {
-        this.projectiles.splice(i, 1);
-        this.events.push({ t: 'projectileDeath', template: p.template, x: p.x, y: p.y, z: p.z, deathType: w.deathType });
-        this.projectileDeathWeapons(p, w.deathType);
-      }
-    } else {
-      this.damage(this.get(id)!, w.damage, w.damageType, o.owner, o.id, w.deathType);
-    }
+    const victim = this.get(id);
+    if (victim) this.damage(victim, damage, w.damageType, o.owner, o.id, w.deathType, w.damageStatus);
     if (!this.pdTargetPos(id)) {
       o.pdTarget = 0;
       o.pdScanIn = Math.floor(this.rng.next() * 4);
@@ -4136,16 +4629,16 @@ export class Game {
         if (!inRange[index] || d < inRange[index]!.d) inRange[index] = { id, d };
       } else if (!inRange[index]) {
         // Predict where it will be (velocity × factor, per engine frame).
-        const pdist = dist(o.x, o.y, x + (vx / 2) * pd.velocityFactor, y + (vy / 2) * pd.velocityFactor);
+        const pdist = dist(o.x, o.y, x + (vx / ENGINE_FRAMES_PER_TICK) * pd.velocityFactor, y + (vy / ENGINE_FRAMES_PER_TICK) * pd.velocityFactor);
         if (!outside[index] || pdist < outside[index]!.d) outside[index] = { id, d: pdist };
       }
     };
     for (const p of this.projectiles) {
-      if (p.owner === o.owner || p.owner < 0) continue;
+      if (p.owner < 0 || this.allied(p.owner, o.owner)) continue;
       consider(-p.id, p.template.kindOf, p.x, p.y, p.x - p.px, p.y - p.py, true);
     }
     for (const t of this.objects) {
-      if (t.dead || t.containedIn || !this.isEnemy(o, t) || !this.canSee(o, t)) continue;
+      if (t.dead || t.containedIn || !this.appearsEnemy(o, t) || !this.canSee(o, t)) continue;
       consider(t.id, t.template.kindOf, t.x, t.y, 0, 0, this.isAirborneTarget(t));
     }
     return (inRange[0] ?? inRange[1] ?? outside[0] ?? outside[1])?.id ?? 0;
@@ -4159,19 +4652,33 @@ export class Game {
   private updateAttackPos(o: GameObject, order: Extract<Order, { kind: 'attackPos' }>): void {
     const set = this.weaponsOf(o);
     const w = [set.primary, set.secondary, set.tertiary][order.lockedSlot];
-    if (!w || order.shotsLeft === 0 || this.outOfAmmo(o)) {
+    if (!w || order.shotsLeft === 0 || this.outOfAmmo(o) || (w.clipSize > 0 && w.autoReload !== 'YES' && this.clipOf(o, order.lockedSlot) <= 0)) {
       this.setOrder(o, { kind: 'idle' });
       return;
     }
     const range = this.rangeOf(o, w);
     const d2 = dist2(o.x, o.y, order.x, order.y);
-    if (o.template.deploy && !this.deployGate(o, d2 > range * range, d2 <= range * range)) return;
+    const loco = this.locomotorOf(o);
+    if (loco?.air && !o.containedIn) {
+      this.attackFromAir(o, loco, w, order, range, d2);
+      return;
+    }
+    const inRange = d2 <= range * range && d2 >= w.minRange * w.minRange;
+    if (o.template.deploy && !this.deployGate(o, !inRange, inRange)) return;
     if (d2 > range * range) {
       if (!this.locomotorOf(o) || o.containedIn || o.held) {
         this.setOrder(o, { kind: 'idle' });
         return;
       }
       this.moveToward(o, order.x, order.y, range * 0.8, true);
+      return;
+    }
+    if (w.minRange > 0 && d2 < w.minRange * w.minRange) {
+      if (loco && !o.containedIn && !o.held) {
+        const away = datan2(o.y - order.y, o.x - order.x);
+        const band = (w.minRange + range) / 2;
+        this.moveToward(o, order.x + dcos(away) * band, order.y + dsin(away) * band, 8, true);
+      }
       return;
     }
     o.path = [];
@@ -4189,7 +4696,11 @@ export class Game {
   }
 
   private endAttack(o: GameObject, order: Extract<Order, { kind: 'attack' }>): void {
-    if (order.resume) {
+    if (order.guard) {
+      order.guard.nextScan = this.frame + GUARD_RETURN_SCAN_FRAMES;
+      this.setOrder(o, order.guard);
+      if (o.jet && this.outOfAmmo(o)) this.startReturn(o, o.jet);
+    } else if (order.resume) {
       this.setOrder(o, { kind: 'move', x: order.resume.x, y: order.resume.y, attackMove: true });
     } else {
       this.setOrder(o, { kind: 'idle' });
@@ -4210,7 +4721,23 @@ export class Game {
       }
       return;
     }
-    const target = o.order.kind === 'attack' ? this.get(o.order.target) : o.order.kind === 'attackPos' ? { x: o.order.x, y: o.order.y } : undefined;
+    const target = o.order.kind === 'attack' ? this.get(o.order.target) : o.order.kind === 'attackPos' ? { x: o.order.x, y: o.order.y, z: terrainHeight(this.map, o.order.x, o.order.y) } : undefined;
+    const elevation = o.template.turretElevation;
+    if (elevation.enabled && o.built >= 1) {
+      let pitch = o.turretPitch;
+      if (target) {
+        const horizontal = dist(o.x, o.y, target.x, target.y);
+        const dz = target.z - o.z - o.template.geometry.height / 2;
+        const actual = datan2(dz, horizontal);
+        pitch = elevation.fire > 0 ? elevation.fire : Math.max(elevation.minimum, actual);
+        if (elevation.fire <= 0 && elevation.ground > 0 && (!('template' in target) || !this.isAirborneTarget(target))) {
+          const weapon = 'template' in target ? this.weaponFor(o, target) : this.weaponsOf(o).primary;
+          pitch = Math.max(elevation.minimum, actual + elevation.ground * dhypot(horizontal, dz) / Math.max(1, weapon ? this.rangeOf(o, weapon) : 1));
+        }
+      } else if (o.turretPhase !== 'hold') pitch = elevation.natural;
+      const rate = elevation.rate * FRAME_SECONDS * (target ? 1 : 0.5);
+      o.turretPitch += Math.max(-rate, Math.min(rate, pitch - o.turretPitch));
+    }
     let desired = o.turretAngle;
     if (target) {
       desired = wrapAngle(datan2(target.y - o.y, target.x - o.x) - o.angle);
@@ -4458,6 +4985,89 @@ export class Game {
   // Containers (transports, garrisons), repair and healing
   // ---------------------------------------------------------------------------------------
 
+  /** ChinookAIUpdate: land for waiting passengers and ordinary evacuation. */
+  private updateHelicopterBoarding(c: GameObject): boolean {
+    const unloading = c.order.kind === 'unload';
+    if (!unloading && c.order.kind !== 'idle') return false;
+    const waiting = this.objects.some((p) => !p.dead && p.order.kind === 'enter' && p.order.target === c.id && this.canEnter(p, c));
+    if (!waiting && !unloading) return false;
+    const ground = terrainHeight(this.map, c.x, c.y);
+    const loco = this.locomotorOf(c)!;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) this.airStep(c, loco, { x: c.holdX, y: c.holdY, z: ground, onPath: 0, speed: 0 }, { preciseZ: true, ultra: true });
+    if (c.z <= ground + 1) {
+      c.z = ground;
+      c.vz = 0;
+      if (unloading) {
+        this.updateUnload(c);
+      }
+    }
+    return true;
+  }
+
+  canCombatDrop(c: GameObject, target?: GameObject): boolean {
+    if (c.dead || c.containedIn || !c.template.chinook?.ropes || !c.passengers.some((id) => this.get(id)?.template.kindOf.has('CAN_RAPPEL'))) return false;
+    // ActionManager::canEnterObject(COMBATDROP_INTO): civilian structures only.
+    return !target || (!target.dead && target.built >= 1 && target.template.container?.kind === 'garrison' && target.neutralHome && this.canSee(c, target));
+  }
+
+  private updateCombatDrop(c: GameObject, order: Extract<Order, { kind: 'combatDrop' }>): void {
+    const md = c.template.chinook!;
+    const target = this.get(order.target);
+    const x = target?.x ?? order.x;
+    const y = target?.y ?? order.y;
+    if (!order.dropping && dist2(c.x, c.y, x, y) > 100) {
+      this.moveToward(c, x, y, 5);
+      return;
+    }
+    const z = Math.max(this.groundZ(c), terrainHeight(this.map, x, y) + (target?.template.geometry.height ?? 0) + md.minDropHeight);
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) this.airStep(c, this.locomotorOf(c)!, { x, y, z, onPath: 0, speed: 0 }, { preciseZ: true, ultra: true });
+    if (!order.dropping) {
+      if (Math.abs(c.z - z) > 3 || dist2(c.x, c.y, x, y) > 100) return;
+      order.dropping = true;
+      c.boxes = 0; // ChinookCombatDropState loses carried supplies.
+      order.next = Array.from({ length: md.ropes }, () => this.frame + Math.floor(this.rng.next() * (md.delayMax - md.delayMin + 1)));
+    }
+    for (let rope = 0; rope < order.next.length; rope++) {
+      if (this.frame < order.next[rope]!) continue;
+      const p = c.passengers.map((id) => this.get(id)).find((p) => p?.template.kindOf.has('CAN_RAPPEL'));
+      if (!p) continue;
+      const bone = this.templates.bone(c.template.name, `ropeend${String(rope + 1).padStart(2, '0')}`) ?? [0, (rope - (md.ropes - 1) / 2) * 5, 0];
+      c.passengers = c.passengers.filter((id) => id !== p.id);
+      p.containedIn = 0;
+      p.x = c.x + bone[0] * dcos(c.angle) - bone[1] * dsin(c.angle);
+      p.y = c.y + bone[0] * dsin(c.angle) + bone[1] * dcos(c.angle);
+      p.z = c.z + bone[2];
+      this.setOrder(p, { kind: 'idle' });
+      p.rappel = { source: c.id, target: target?.id ?? 0, speed: md.rappelSpeed };
+      p.modelFlags.add('RAPPELLING');
+      order.next[rope] = this.frame + md.delayMin + Math.floor(this.rng.next() * (md.delayMax - md.delayMin + 1));
+    }
+    if (!c.passengers.some((id) => this.get(id)?.template.kindOf.has('CAN_RAPPEL')) && !this.objects.some((p) => !p.dead && p.rappel?.source === c.id)) this.setOrder(c, { kind: 'idle' });
+  }
+
+  /** AIRappelState: each ranger kills up to two garrison defenders; two costs its own life. */
+  private updateRappel(p: GameObject): void {
+    const r = p.rappel!;
+    const target = this.get(r.target);
+    const floor = terrainHeight(this.map, p.x, p.y) + (target?.template.geometry.height ?? 0);
+    p.z = Math.max(floor, p.z - Math.min(r.speed, 160) / SIM_HZ);
+    if (p.z > floor) return;
+    p.rappel = undefined;
+    p.modelFlags.delete('RAPPELLING');
+    if (!target) { p.z = this.groundZ(p); return; }
+    const enemies = target.passengers.map((id) => this.get(id)).filter((u): u is GameObject => !!u && !this.allied(p.owner, u.owner)).slice(0, 2);
+    for (const enemy of enemies) this.kill(enemy, 'NORMAL');
+    target.passengers = target.passengers.filter((id) => this.get(id));
+    if (enemies.length === 2) { this.kill(p, 'NORMAL'); return; }
+    if (!target.passengers.length && target.neutralHome) target.owner = -1;
+    if (this.canEnter(p, target)) {
+      p.containedIn = target.id;
+      p.containedFrame = this.frame;
+      target.passengers.push(p.id);
+      if (target.owner < 0) target.owner = p.owner;
+    } else this.placeOutside(target, p, p.angle);
+  }
+
   /** Who is inside a container: a tunnel shows its owner's whole network. */
   passengersOf(c: GameObject): number[] {
     if (c.template.container?.kind === 'tunnel') return this.players[c.owner]?.tunnel ?? [];
@@ -4497,18 +5107,20 @@ export class Game {
   }
 
   canEnter(o: GameObject, entry: GameObject): boolean {
-    if (this.canPilotBoard(o, entry)) return true;
+    if (this.canCrewVehicle(o, entry) || this.canPilotBoard(o, entry)) return true;
     const c = this.containerFor(entry);
     if (c !== entry && (o === entry || entry.built < 1 || entry.dead || entry.owner !== o.owner)) return false;
     const box = c.template.container;
     if (!box || o === c || o.containedIn || c.built < 1 || c.dead || !o.template.isUnit) {
       return false;
     }
-    const friendly = c.owner === o.owner || (box.kind === 'garrison' && c.owner < 0);
-    if (!friendly || this.locomotorOf(c)?.air) {
+    const friendly = c.owner === o.owner || (box.kind === 'heal' && this.allied(c.owner, o.owner)) || (box.kind === 'garrison' && c.owner < 0);
+    if (!friendly || (this.locomotorOf(c)?.air && !c.template.chinook) || o.template.transportSlots <= 0) {
       return false;
     }
+    if (c.sell || o.dead || o.built < 1 || (c.subdualDamage ?? 0) >= c.maxHealth) return false;
     const kinds = o.template.kindOf;
+    if (box.kind === 'garrison' && (kinds.has('NO_GARRISON') || (c.health <= c.maxHealth * REALLY_DAMAGED_RATIO && !c.template.kindOf.has('GARRISONABLE_UNTIL_DESTROYED')))) return false;
     if (box.allowKinds.length && !box.allowKinds.some((k) => kinds.has(k))) {
       return false;
     }
@@ -4542,6 +5154,13 @@ export class Game {
       this.moveToward(o, c.x, c.y, reach - 5);
       return;
     }
+    if (c.template.chinook && c.z > terrainHeight(this.map, c.x, c.y) + 1) return;
+    if (this.canCrewVehicle(o, c)) {
+      c.unmanned = false;
+      this.capture(c, o.owner);
+      this.kill(o, 'REMOVED', true);
+      return;
+    }
     if (this.canPilotBoard(o, c)) {
       // VeterancyCrateCollide (IsPilot): gainExpForLevel(pilot's level), and the pilot is spent.
       c.level = Math.min(3, c.level + o.level);
@@ -4571,6 +5190,10 @@ export class Game {
    * VeterancyCrateCollide::isValidToExecute for a pilot: a ranked pilot and one of his own
    * trainable ground vehicles (RequiredKindOf/ForbiddenKindOf) that can still rank up.
    */
+  canCrewVehicle(p: GameObject, v: GameObject): boolean {
+    return !!v.unmanned && !v.dead && !p.dead && !p.containedIn && p.template.kindOf.has('INFANTRY') && p.owner >= 0;
+  }
+
   canPilotBoard(p: GameObject, v: GameObject): boolean {
     const pv = p.template.pilotVet;
     if (!pv || p.level <= 0 || v.dead || v === p || v.owner !== p.owner || v.built < 1) return false;
@@ -4589,6 +5212,7 @@ export class Game {
     o.x = c.x;
     o.y = c.y;
     o.z = c.z;
+    if (this.isDisabled(c)) return;
     if (c.template.container?.internetHack && o.template.hackInternet) {
       // InternetHackContain orders everyone inside to hack.
       if (o.order.kind !== 'hack') this.startHack(o);
@@ -4684,8 +5308,9 @@ export class Game {
   /** Runs into the target; on contact the hijack / sabotage executes and the infiltrator is used up. */
   private updateInfiltrate(o: GameObject, order: Extract<Order, { kind: 'infiltrate' }>): void {
     const t = this.get(order.target);
-    if (!t || !this.canInfiltrate(o, t)) {
-      this.setOrder(o, { kind: 'idle' });
+    if (!t || !this.canInfiltrate(o, t) || (order.guard && !this.guardChaseValid(o, t, order.guard))) {
+      if (order.guard) order.guard.nextScan = this.frame + GUARD_RETURN_SCAN_FRAMES;
+      this.setOrder(o, order.guard ?? { kind: 'idle' });
       return;
     }
     if (!this.arriveAt(o, t)) return;
@@ -4706,7 +5331,7 @@ export class Game {
     this.setOrder(v, { kind: 'idle' });
     v.level = o.level = Math.max(v.level, o.level);
     this.events.push({ t: 'captured', id: v.id, from, to: o.owner });
-    this.events.push({ t: 'sound', event: 'HijackDriver', x: v.x, y: v.y, z: v.z });
+    this.events.push({ t: 'sound', event: 'HijackDriver', x: v.x, y: v.y, z: v.z, owner: v.owner });
     if (!v.template.dies.ejectPilot.length) {
       this.kill(o, 'REMOVED', true);
       return;
@@ -4767,7 +5392,7 @@ export class Game {
   /** BattleBusSlowDeathBehavior::update (first death): land as a held hulk; an empty hulk dies with EXTRA_4. */
   private updateSecondLife(o: GameObject): void {
     const m = o.template.slowDeaths[o.secondLifeModule]!;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     if (o.secondLife === 1) {
       if (this.frame > o.secondLifeGround && !o.tumble && o.z <= this.groundZ(o) + 1) {
         o.secondLife = 2;
@@ -4786,7 +5411,7 @@ export class Game {
   }
 
   private busFx(o: GameObject, fx: string | undefined, ocl: string | undefined): void {
-    if (fx?.trim()) this.events.push({ t: 'fx', fx: fx.trim(), x: o.x, y: o.y, z: o.z });
+    if (fx?.trim()) this.events.push({ t: 'fx', fx: fx.trim(), owner: o.owner, x: o.x, y: o.y, z: o.z });
     if (ocl?.trim()) {
       this.events.push({ t: 'ocl', id: o.id, ocl: ocl.trim() });
       this.powers.runOcl(ocl.trim(), o.owner, o.x, o.y, o, 'CREATE_AT_LOCATION', 1);
@@ -4909,7 +5534,40 @@ export class Game {
     order.timer = o.containedIn ? h.fastDelayFrames : h.delayFrames;
   }
 
-  /** Unloads everyone around the container (a tunnel empties the whole network here). */
+  /** Player unloads respect the container's exit gate, including repeated unload commands. */
+  private updateUnload(entry: GameObject): void {
+    const c = entry.template.container?.kind === 'tunnel' ? entry : this.containerFor(entry);
+    const ids = [...this.passengersOf(c)].filter((id) => !this.get(id)?.template.kindOf.has('PORTABLE_STRUCTURE'));
+    if (!ids.length) { this.setOrder(entry, { kind: 'idle' }); return; }
+    if (this.engineFrame < c.nextExitFrame) return;
+    const delay = c.template.container?.exitDelay ?? 0;
+    for (const [i, id] of ids.entries()) {
+      const p = this.get(id);
+      if (!p || p.dead) continue;
+      this.placeOutside(c, p, i * Math.PI * 2 / ids.length);
+      if (c.template.container?.kind === 'tunnel') this.players[c.owner]!.tunnel = this.players[c.owner]!.tunnel.filter((n) => n !== id);
+      else c.passengers = c.passengers.filter((n) => n !== id);
+      this.onRemoving(c, p, false);
+      c.nextExitFrame = this.engineFrame + delay;
+      if (delay) break;
+    }
+    if (!this.passengersOf(c).length) {
+      this.setOrder(entry, { kind: 'idle' });
+      if (c.template.container?.kind === 'garrison' && c.neutralHome) c.owner = -1;
+    }
+  }
+
+  /** Original OpenContain module and object sounds, with module sounds limited to once per frame. */
+  private containerSound(c: GameObject, entering: boolean): void {
+    const key = entering ? 'lastEnterSound' : 'lastExitSound';
+    const module = entering ? c.template.container?.enterSound : c.template.container?.exitSound;
+    const event = c.template.block.get(entering ? 'SoundEnter' : 'SoundExit')?.trim();
+    if (module && c[key] !== this.engineFrame) this.events.push({ t: 'sound', event: module, x: c.x, y: c.y, z: c.z, owner: c.owner });
+    if (event) this.events.push({ t: 'sound', event, x: c.x, y: c.y, z: c.z, owner: c.owner });
+    c[key] = this.engineFrame;
+  }
+
+  /** Unloads everyone immediately for destruction, capture, or rider replacement. */
   evacuate(entry: GameObject, swapping = false): void {
     const c = entry.template.container?.kind === 'tunnel' ? entry : this.containerFor(entry);
     const tunnel = c.template.container?.kind === 'tunnel';
@@ -4933,7 +5591,9 @@ export class Game {
    * RiderChangeContain::onContaining: the rider's model condition, weapon set flag and command
    * set go on the bike, which takes the rider's rank (the rider keeps none while riding).
    */
-  private onContaining(c: GameObject, p: GameObject): void {
+  private onContaining(c: GameObject, p: GameObject, initialPayload = false): void {
+    if (!initialPayload) this.containerSound(c, true);
+    if (c.template.stealth?.rider) c.stealthDelay = p.template.stealth?.delayFrames ?? 0;
     const r = c.template.container?.riders?.find((x) => x.template === p.template.name);
     if (!r) return;
     c.modelFlags.add(r.modelFlag);
@@ -4950,6 +5610,7 @@ export class Game {
    * rider leaving on his own scuttles the bike: unselectable, ScuttleStatus, dead after ScuttleDelay.
    */
   private onRemoving(c: GameObject, p: GameObject, swapping: boolean): void {
+    this.containerSound(c, false);
     const box = c.template.container;
     const r = box?.riders?.find((x) => x.template === p.template.name);
     if (!box?.riders || c.dead) return;
@@ -4989,22 +5650,23 @@ export class Game {
     for (const id of [...c.passengers]) {
       const u = this.get(id);
       if (!u) continue;
-      if ((this.frame - u.containedFrame) * 2 >= frames) {
+      if ((this.frame - u.containedFrame) * ENGINE_FRAMES_PER_TICK >= frames) {
         this.heal(u, u.maxHealth);
         c.passengers = c.passengers.filter((p) => p !== id);
         const exit = this.exitPoint(c, c.template.exitRally);
         this.placeOutside(c, u, datan2(exit.y - c.y, exit.x - c.x));
       } else {
-        this.heal(u, (u.maxHealth / frames) * 2);
+        this.heal(u, (u.maxHealth / frames) * ENGINE_FRAMES_PER_TICK);
       }
     }
   }
 
-  /** ActionManager::canGetRepairedAt: a damaged ground vehicle at an own REPAIR_PAD dock. */
+  /** ActionManager::canGetRepairedAt: a damaged ground vehicle at an allied REPAIR_PAD dock. */
   canGetRepairedAt(o: GameObject, pad: GameObject): boolean {
     return (
       pad.template.repairDock !== undefined &&
-      pad.owner === o.owner &&
+      this.allied(pad.owner, o.owner) &&
+      !pad.sell &&
       !pad.dead &&
       pad.built >= 1 &&
       !o.dead &&
@@ -5023,7 +5685,7 @@ export class Game {
    */
   private updateDock(o: GameObject, order: Extract<Order, { kind: 'dock' }>): void {
     const pad = this.get(order.target);
-    if (!pad || pad.dead || pad.owner !== o.owner) {
+    if (!pad || pad.dead || pad.sell || !this.allied(pad.owner, o.owner)) {
       o.dockState = 0;
       this.setOrder(o, { kind: 'idle' });
       return;
@@ -5071,7 +5733,7 @@ export class Game {
           order.phase = 'exit';
           return;
         }
-        this.heal(o, order.rate * 2);
+        this.heal(o, order.rate * ENGINE_FRAMES_PER_TICK);
         return;
       }
       case 'exit': {
@@ -5083,9 +5745,14 @@ export class Game {
     }
   }
 
+  /** ActionManager::canRepairObject: live, completed allied or neutral structures. */
+  canRepair(o: GameObject, target: GameObject): boolean {
+    return o.template.repairRate > 0 && !o.dead && !target.dead && !target.sell && target.built >= 1 && target.template.isStructure && target.health < target.maxHealth && (target.owner < 0 || this.allied(o.owner, target.owner));
+  }
+
   private updateRepair(o: GameObject, order: Extract<Order, { kind: 'repair' }>): void {
     const target = this.get(order.target);
-    if (!target || target.owner !== o.owner || target.health >= target.maxHealth) {
+    if (!target || !this.canRepair(o, target)) {
       this.setOrder(o, { kind: 'idle' });
       return;
     }
@@ -5103,7 +5770,7 @@ export class Game {
   /** BaseRegenerateUpdate and AutoHealBehavior. */
   private updateHealing(o: GameObject): void {
     const area = o.template.autoHeal;
-    if (area && area.radius > 0 && !o.healBurstDone && (area.startsActive || o.autoHealActive) && (this.frame + o.id) % area.delayFrames === 0) {
+    if (area && !this.isDisabled(o) && area.radius > 0 && !o.healBurstDone && (area.startsActive || o.autoHealActive) && (this.frame + o.id) % area.delayFrames === 0) {
       const r2 = area.radius * area.radius;
       for (const other of this.objects) {
         if (!other.dead && other.owner === o.owner && other !== o && dist2(other.x, other.y, o.x, o.y) <= r2 && (!area.kindOf.length || area.kindOf.some((k) => other.template.kindOf.has(k)))) {
@@ -5119,10 +5786,17 @@ export class Game {
     if (t.baseRegen && this.frame - o.lastDamageFrame > BASE_REGEN_DELAY_FRAMES) {
       this.heal(o, o.maxHealth * BASE_REGEN_PER_SECOND * FRAME_SECONDS);
     }
+    // DefaultThingTemplate's inheritable AutoHealBehavior is a separate module
+    // on every trainable object: elite/heroic heal 10 HP/s after 5s without damage.
+    if (t.trainable && o.level >= 2 && !this.isDisabled(o) &&
+      this.frame - o.lastDamageFrame >= 5 * SIM_HZ &&
+      (this.frame - o.lastDamageFrame) % SIM_HZ === 0) {
+      this.heal(o, 10);
+    }
     const heal = t.autoHeal && t.autoHeal.radius === 0 ? t.autoHeal : undefined;
     // AutoHealBehavior: StartHealingDelay after damage; a draining mine's healing is stopped.
     if (
-      heal &&
+      heal && !this.isDisabled(o) &&
       (heal.startsActive || o.autoHealActive) &&
       !o.mine?.draining &&
       this.frame - o.lastDamageFrame >= heal.startDelayFrames &&
@@ -5138,15 +5812,28 @@ export class Game {
   // ---------------------------------------------------------------------------------------
 
   /** Rotates body toward a heading; true when facing it closely enough to act. */
-  private turnToward(o: GameObject, heading: number): boolean {
+  private turnToward(o: GameObject, heading: number, turnScale = 1): boolean {
     const loco = this.locomotorOf(o);
     if (!loco) {
       return true;
     }
     const diff = wrapAngle(heading - o.angle);
-    const step = loco.turnRate * FRAME_SECONDS;
+    const damagedRate = loco.block.num('TurnRateDamaged', loco.turnRate * 180 / Math.PI);
+    const rate = o.health <= o.maxHealth * 0.35 && damagedRate >= 0 ? Math.min(loco.turnRate, damagedRate * Math.PI / 180) : loco.turnRate;
+    const step = rate * FRAME_SECONDS * turnScale;
     o.angle = wrapAngle(o.angle + Math.max(-step, Math.min(step, diff)));
     return Math.abs(diff) <= step + 0.15;
+  }
+
+  /** Original rotateObjAroundLocoPivot: rotate the center around the offset pivot. */
+  private turnGround(o: GameObject, loco: LocomotorTemplate, goal: Point, scale: number, braking: boolean): void {
+    const g = o.template.geometry;
+    const offset = braking ? 0 : loco.block.num('TurnPivotOffset', 0) * (g.box ? Math.hypot(g.major, g.minor) : g.major);
+    const px = o.x + dcos(o.angle) * offset, py = o.y + dsin(o.angle) * offset;
+    if (offset && Math.abs(goal.x - px) < 0.1 && Math.abs(goal.y - py) < 0.1) return;
+    this.turnToward(o, datan2(goal.y - py, goal.x - px), scale);
+    o.x = px - dcos(o.angle) * offset;
+    o.y = py - dsin(o.angle) * offset;
   }
 
   /**
@@ -5226,7 +5913,7 @@ export class Game {
    * slows, waits, repaths or steps aside instead.
    */
   private unitCollisions(): void {
-    const units = this.objects.filter((o) => this.isGroundUnit(o));
+    const units = this.objects.filter((o) => this.isGroundUnit(o) && !o.template.kindOf.has('NO_COLLIDE'));
     for (let i = 0; i < units.length; i++) {
       const a = units[i]!;
       const ga = a.template.geometry;
@@ -5539,6 +6226,11 @@ export class Game {
    * computePointOnPath goal, capped by the blocked speed (with its bump damping).
    */
   private driveGround(o: GameObject, loco: LocomotorTemplate, x: number, y: number, tolerance: number, chasing: boolean, detour = false): boolean {
+    if (o.health <= o.maxHealth * 0.35) {
+      const speed = loco.block.num('SpeedDamaged', loco.speed);
+      const acceleration = loco.block.num('AccelerationDamaged', loco.acceleration);
+      loco = { ...loco, speed: speed < 0 ? loco.speed : Math.min(loco.speed, speed), acceleration: acceleration < 0 ? loco.acceleration : Math.min(loco.acceleration, acceleration) };
+    }
     const dest = o.goalPos && o.pathGoal && o.pathGoal.x === x && o.pathGoal.y === y ? o.goalPos : { x, y };
     // Near a stand-in point (adjusted goal, path end) only counts as arrived when it keeps us within
     // `tolerance` of (x, y); otherwise stopping `tolerance` short of a point already off the goal
@@ -5588,21 +6280,21 @@ export class Game {
     o.lookX = look.x;
     o.lookY = look.y;
     // doLocomotor: blocked frames accumulate while the collision logic keeps reporting us blocked.
-    if (o.blockedNow) o.blockedFrames += 2;
+    if (o.blockedNow) o.blockedFrames += ENGINE_FRAMES_PER_TICK;
     else o.blockedFrames = 0;
     o.blockedNow = false;
     let blocked = o.blockedFrames > 0;
-    let desired = loco.speed;
+    let desired = Math.min(loco.speed, o.order.kind === 'move' ? o.order.speedCap ?? Infinity : Infinity);
     if (blocked && desired > o.maxBlockedSpeed) {
       desired = o.maxBlockedSpeed;
       if (o.bumpLimit > desired) o.bumpLimit = desired;
-      o.bumpLimit *= 0.95 * 0.95;
+      o.bumpLimit *= 0.95 ** ENGINE_FRAMES_PER_TICK;
       desired = o.bumpLimit;
     } else {
       blocked = false;
       if (o.bumpLimit < Infinity) {
         if (o.bumpLimit < desired * 0.2) o.bumpLimit = desired * 0.2;
-        o.bumpLimit *= 1.05 * 1.05;
+        o.bumpLimit *= 1.05 ** ENGINE_FRAMES_PER_TICK;
         if (o.bumpLimit >= loco.speed) o.bumpLimit = Infinity;
       }
       if (desired > o.bumpLimit) desired = o.bumpLimit;
@@ -5610,16 +6302,28 @@ export class Game {
     o.maxBlockedSpeed = Infinity;
     // locoUpdate_moveTowardsPosition: blocked only while we'd go faster than allowed.
     if (blocked && desired > o.speed) blocked = false;
-    const heading = datan2(look.y - o.y, look.x - o.x);
+    let heading = datan2(look.y - o.y, look.x - o.x);
+    const wheeled = /WHEELS|MOTORCYCLE/.test(loco.appearance);
+    const relative = Math.abs(wrapAngle(heading - o.angle));
+    if (wheeled && loco.canMoveBackwards) {
+      if (o.speed === 0) o.groundReverse = relative > Math.PI / 2;
+      if (relative < Math.PI / 2) o.groundReverse = false;
+      // Short maneuvers reverse directly; longer ones back through a three-point turn.
+      if (o.groundReverse && look.dist <= 5 * o.template.geometry.major) heading = wrapAngle(heading + Math.PI);
+    } else o.groundReverse = false;
+    const shortReverse = o.groundReverse && look.dist <= 5 * o.template.geometry.major;
+    const turnGoal = shortReverse ? { x: 2 * o.x - look.x, y: 2 * o.y - look.y } : look;
+    const braking = look.dist < (o.speed / 1.5) * (o.speed / Math.max(1, loco.braking));
     if (blocked) {
       // Scrub speed to what's allowed and only turn in place (rotateObjAroundLocoPivot).
       o.speed = Math.min(o.speed, desired);
-      this.turnToward(o, heading);
+      this.turnGround(o, loco, turnGoal, 1, braking);
     } else {
-      this.turnToward(o, heading);
+      const turnSpeed = Math.max(loco.minTurnSpeed, desired / 4, 0.001);
+      this.turnGround(o, loco, turnGoal, wheeled ? Math.min(1, Math.abs(o.speed) / turnSpeed) : 1, braking);
       this.groundSpeed(o, loco, heading, look.x, look.y, look.dist, desired);
     }
-    const step = o.speed * FRAME_SECONDS;
+    const step = o.speed * FRAME_SECONDS * (o.groundReverse ? -1 : 1);
     o.x += dcos(o.angle) * step;
     o.y += dsin(o.angle) * step;
     o.z = this.groundZ(o);
@@ -5841,8 +6545,8 @@ export class Game {
    */
   private updateAirfieldDoors(af: GameObject): void {
     const p = af.template.parking!;
-    for (let sub = 0; sub < 2; sub++) {
-      const now = this.frame * 2 + sub;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+      const now = this.frame * ENGINE_FRAMES_PER_TICK + sub;
       for (let i = 0; i < Math.min(p.doors, af.doors.length); i++) {
         const d = af.doors[i]!;
         const id = af.parkingSpaces[i];
@@ -5876,7 +6580,7 @@ export class Game {
   }
 
   /**
-   * JetOrHeliTaxiState: follows its precise ground path with the SET_TAXIING locomotor, two engine
+   * JetOrHeliTaxiState: follows its precise ground path with the SET_TAXIING locomotor, engine
    * frames — Locomotor::moveTowardsPositionTreads with ULTRA_ACCURATE (double turn rate): the
    * more it has to turn the slower it goes (standing still from 45°), 60% speed while still
    * turning within two cells of a waypoint, Acceleration up and Braking down. True when done.
@@ -5885,9 +6589,9 @@ export class Game {
     const speed = loco.speed / 30;
     const accel = loco.acceleration / 900;
     const braking = loco.braking / 900;
-    const turn = (loco.turnRate / 30) * 2;
+    const turn = (loco.turnRate / 30) * ENGINE_FRAMES_PER_TICK;
     let forward = o.vx * dcos(o.angle) / 30 + o.vy * dsin(o.angle) / 30;
-    for (let sub = 0; sub < 2 && j.path.length; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK && j.path.length; sub++) {
       const wp = j.path[0]!;
       const dx = wp.x - o.x;
       const dy = wp.y - o.y;
@@ -5955,10 +6659,6 @@ export class Game {
     if (!loco) return false;
     const af = this.jetAirfield(o, j);
     const layout = af && j.space >= 0 ? this.airfieldLayout(af, j.space, o.template.jet!.parkingOffset, o.id) : undefined;
-    if (af && (j.phase === 'parked' || j.phase === 'reload')) {
-      // ParkingPlaceBehavior::setHealee + update: HealAmountPerSecond while it sits there.
-      o.health = Math.min(o.maxHealth, o.health + af.template.parking!.healPerSecond * FRAME_SECONDS);
-    }
     const owned = this.jetStep(o, j, loco, af, layout);
     if ((o.vx !== 0 || o.vy !== 0 || o.vz !== 0) && j.air) o.modelFlags.add('JETEXHAUST');
     else o.modelFlags.delete('JETEXHAUST');
@@ -5966,6 +6666,21 @@ export class Game {
     const inProgress = phase !== 'air' && phase !== 'returning' && phase !== 'deadAirfield' && phase !== 'parked' && phase !== 'reload';
     j.enginesOn = o.template.kindOf.has('PRODUCED_AT_HELIPAD') || inProgress || o.z - terrainHeight(this.map, o.x, o.y) > -9 * GRAVITY_PER_FRAME || o.moving;
     return owned;
+  }
+
+  /** ParkingPlaceBehavior heals its registered parked aircraft every six engine frames. */
+  private updateAirfieldHealing(af: GameObject): void {
+    const patients = this.objects.filter((o) => !o.dead && o.jet?.airfield === af.id && !o.jet.air &&
+      (o.jet.phase === 'parked' || o.jet.phase === 'reload') && this.jetAirfield(o, o.jet) === af);
+    const ids = patients.map((o) => o.id);
+    if (ids.length !== af.parkingHealIds.length || ids.some((id, i) => id !== af.parkingHealIds[i])) {
+      af.parkingHealIds = ids;
+      af.parkingHealAt = ids.length ? this.frame + 6 : 0;
+    }
+    if (ids.length && this.frame >= af.parkingHealAt) {
+      af.parkingHealAt = this.frame + 6;
+      for (const patient of patients) this.heal(patient, af.template.parking!.healPerSecond / 5);
+    }
   }
 
   /** One sim frame of the JetAIStateMachine / HeliAIStateMachine states. */
@@ -5989,7 +6704,7 @@ export class Game {
         o.x = layout.parking.x;
         o.y = layout.parking.y;
         o.z = terrainHeight(this.map, o.x, o.y);
-        for (let sub = 0; sub < 2 && Math.abs(wrapAngle(o.angle - layout.angle)) > 0.001; sub++) {
+        for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK && Math.abs(wrapAngle(o.angle - layout.angle)) > 0.001; sub++) {
           const turn = taxiLoco.turnRate / 30;
           o.angle = wrapAngle(o.angle + Math.max(-turn, Math.min(turn, wrapAngle(layout.angle - o.angle))));
         }
@@ -6116,7 +6831,7 @@ export class Game {
       return;
     }
     const heading = datan2(layout.end.y - o.y, layout.end.x - o.x);
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       const turn = taxiLoco.turnRate / 30;
       o.angle = wrapAngle(o.angle + Math.max(-turn, Math.min(turn, wrapAngle(heading - o.angle))));
     }
@@ -6129,9 +6844,9 @@ export class Game {
       if (!j.waitedFor) j.waitedFor = waiter;
       return;
     }
-    const now = this.frame * 2;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK;
     if (!j.pauseStarted) {
-      j.timer = now + o.template.jet!.takeoffPauseFrames * 2;
+      j.timer = now + o.template.jet!.takeoffPauseFrames * ENGINE_FRAMES_PER_TICK;
       j.transferAt = now + (j.waitedFor ? 2 : 1);
       if (!j.waitedFor) j.waitedFor = o.id;
       j.pauseStarted = true;
@@ -6174,7 +6889,7 @@ export class Game {
    */
   private stepRunwayTakeoff(o: GameObject, j: JetState, loco: LocomotorTemplate, af: GameObject | undefined, layout: AirfieldLayout): void {
     const p = this.airParams(loco);
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       this.transferRunway(af, o);
       const d = dhypot(layout.end.x - o.x, layout.end.y - o.y, layout.end.z - o.z);
       let ratio = 1 - d / Math.max(0.001, layout.takeoffDist);
@@ -6209,7 +6924,7 @@ export class Game {
    */
   private stepRunwayLanding(o: GameObject, j: JetState, loco: LocomotorTemplate, af: GameObject | undefined, layout: AirfieldLayout): void {
     const p = this.airParams(loco);
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       if (!j.landingSound && o.z - 0.25 <= terrainHeight(this.map, o.x, o.y)) {
         j.landingSound = true;
         this.events.push({ t: 'jetSound', id: o.id, sound: 'wheelScreech', x: o.x, y: o.y, z: o.z });
@@ -6255,7 +6970,7 @@ export class Game {
    * unless it keeps it); landing ends with flight disallowed, reloading.
    */
   private stepHeliTakeoffOrLanding(o: GameObject, j: JetState, loco: LocomotorTemplate, af: GameObject | undefined, landing: boolean): void {
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       const wp = j.path[j.pathIndex];
       if (!wp) break;
       const wz = wp.z ?? o.z;
@@ -6330,11 +7045,13 @@ export class Game {
 
   /** RETURNING_FOR_LANDING. */
   private startReturn(o: GameObject, j: JetState): void {
+    const guard = o.order.kind === 'guard' ? o.order : o.order.kind === 'attack' ? o.order.guard : undefined;
     j.phase = 'returning';
     j.attacked = false;
     j.victim = 0;
     j.idleFrames = 0;
     this.setOrder(o, { kind: 'idle' });
+    j.guardOrder = guard;
   }
 
   /**
@@ -6403,6 +7120,7 @@ export class Game {
     const old = this.get(j.airfield);
     if (old && old !== af) this.releaseSpace(old, o);
     j.airfield = af.id;
+    o.producer = af.id;
     j.homeX = af.x;
     j.homeY = af.y;
     if (o.template.kindOf.has('PRODUCED_AT_HELIPAD')) {
@@ -6458,7 +7176,7 @@ export class Game {
     let frames = 0;
     [set.primary, set.secondary, set.tertiary].forEach((w, slot) => {
       if (!w) return;
-      let rt = w.clipReloadFrames;
+      let rt = Math.max(1, Math.floor(w.clipReloadFrames / Math.max(0.01, this.bonusOf(o, w).rate)));
       if (w.clipSize > 0) rt = Math.floor((rt * (w.clipSize - Math.max(0, this.clipOf(o, slot)))) / w.clipSize);
       frames = Math.max(frames, rt);
     });
@@ -6481,7 +7199,10 @@ export class Game {
       if (full > this.clipOf(o, slot)) this.setClip(o, slot, full);
       if (this.clipOf(o, slot) !== w.clipSize) done = false;
     });
-    if (done) j.phase = 'parked';
+    if (done) {
+      j.phase = 'parked';
+      if (j.guardOrder && o.order === j.reloadOrder) this.setOrder(o, j.guardOrder);
+    }
   }
 
   /**
@@ -6743,7 +7464,7 @@ export class Game {
   }
 
   /**
-   * Flies toward (x, y) on a two-node flight path from where this leg began, two engine frames
+   * Flies toward (x, y) on a two-node flight path from where this leg began, engine frames
    * (AIUpdateInterface::doLocomotor, POSITION_ON_PATH). True once the along-path distance
    * (Path::computeFlightDistToGoal) is within `tolerance` or CloseEnoughDist — WINGS, which can't
    * stop, arrive by passing abeam of the goal.
@@ -6758,17 +7479,17 @@ export class Game {
       const dot = ((x - o.x) * (leg.gx - leg.sx) + (y - o.y) * (leg.gy - leg.sy)) / len;
       return Math.max(0, dot);
     };
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       if (onPath() < reach) return true;
       this.airStep(o, loco, { x, y, z: 0, onPath: onPath(), speed: speedCap });
     }
     return onPath() < reach;
   }
 
-  /** Locomotor::locoUpdate_maintainCurrentPosition around (holdX, holdY), two engine frames. */
+  /** Locomotor::locoUpdate_maintainCurrentPosition around (holdX, holdY), in engine-frame steps. */
   private holdAir(o: GameObject, loco: LocomotorTemplate): void {
     o.flight = undefined;
-    for (let sub = 0; sub < 2; sub++) this.airStep(o, loco, undefined);
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) this.airStep(o, loco, undefined);
     if (loco.appearance !== 'WINGS') o.moving = o.vx !== 0 || o.vy !== 0;
   }
 
@@ -6776,7 +7497,7 @@ export class Game {
   /** Object::canCrushOrSquish: enemies (or neutrals) that squish, or are softer than our CrusherLevel. */
   private canCrush(a: GameObject, b: GameObject): boolean {
     const level = a.template.crusherLevel;
-    if (!level || (a.owner >= 0 && a.owner === b.owner) || a.disabledUntil > this.frame) return false;
+    if (!level || (a.owner >= 0 && this.allied(a.owner, b.owner)) || this.isDisabled(a)) return false;
     return b.template.squishable || level > b.template.crushableLevel;
   }
 
@@ -6796,15 +7517,61 @@ export class Game {
    * PhysicsBehavior::checkForOverlapCollision (crushables die once the crusher is past their
    * centre): DAMAGE_CRUSH, DEATH_CRUSHED.
    */
+  private updateScenery(): void {
+    // Collision callbacks and ToppleUpdate run at the original engine's 30 Hz.
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) for (const tree of this.objects) {
+      const t = tree.template;
+      if (tree.dead || (!t.treeTopple && !t.collideWeapon)) continue;
+      for (const other of this.objects) {
+        if (other === tree || other.dead || other.containedIn || !other.template.isUnit || this.isAirborne(other)) continue;
+        if (!this.inFootprint(other, tree.x, tree.y, this.radiusOf(tree))) continue;
+        if (t.collideWeapon && (!t.collideWeapon.requiresFlame || tree.flame === 1)) this.fire(tree, t.collideWeapon.weapon, other);
+        if (t.treeTopple && !tree.treeTopple && other.template.crusherLevel > 1 && other.moving) {
+          const dx = tree.x - other.x, dy = tree.y - other.y;
+          const length = Math.hypot(dx, dy) || 1;
+          const speed = Math.max(0.01, Math.hypot(other.vx, other.vy) / 30);
+          const heading = datan2(dy, dx);
+          const left = wrapAngle(heading + Math.PI / 2 - tree.angle);
+          const right = wrapAngle(heading - Math.PI / 2 - tree.angle);
+          const yawSteps = Math.max(1, Math.floor((Math.PI / 2 - Math.PI / 64) / (speed * t.treeTopple.velocity * 2)));
+          tree.treeTopple = { dirX: dx / length, dirY: dy / length, angle: 0, velocity: speed * t.treeTopple.velocity, acceleration: speed * t.treeTopple.acceleration, down: false, yaw: tree.angle, yawDelta: (Math.abs(left) < Math.abs(right) ? left : right) / yawSteps, yawSteps };
+          tree.modelFlags.add('TOPPLED');
+          if (t.treeTopple.fx) this.events.push({ t: 'fx', fx: t.treeTopple.fx, owner: tree.owner, x: tree.x, y: tree.y, z: tree.z });
+          const stump = this.templates.thing(t.treeTopple.stump ?? '');
+          if (stump) {
+            const o = this.spawn(stump, -1, tree.x, tree.y, tree.angle, 1);
+            if (tree.smoldering) o.modelFlags.add('BURNED');
+          }
+        }
+      }
+      const fall = tree.treeTopple;
+      if (!fall || fall.down || !t.treeTopple) continue;
+      if (fall.yawSteps > 0) { tree.angle = wrapAngle(tree.angle + fall.yawDelta); fall.yaw = tree.angle; fall.yawSteps--; }
+      const limit = Math.PI / 2 - Math.PI / 64;
+      fall.angle += Math.min(fall.velocity, limit - fall.angle);
+      if (fall.angle >= limit && fall.velocity > 0) {
+        fall.velocity *= -t.treeTopple.bounce;
+        if (Math.abs(fall.velocity) < 0.01) {
+          fall.velocity = 0;
+          fall.down = true;
+          if (t.treeTopple.kill) this.kill(tree, 'TOPPLED');
+        } else if (Math.abs(fall.velocity) >= 0.03 && t.treeTopple.bounceFx) {
+          this.events.push({ t: 'fx', fx: t.treeTopple.bounceFx, owner: tree.owner, x: tree.x, y: tree.y, z: tree.z });
+        }
+      } else fall.velocity += fall.acceleration;
+    }
+  }
+
   private updateCrushing(): void {
     for (const c of this.objects) {
       if (c.dead || c.containedIn || !c.moving || !c.template.crusherLevel) continue;
-      const dirX = dcos(c.angle);
-      const dirY = dsin(c.angle);
+      const direction = c.groundReverse ? -1 : 1;
+      const dirX = dcos(c.angle) * direction;
+      const dirY = dsin(c.angle) * direction;
       const reach = this.radiusOf(c) + 20;
       for (const v of this.objects) {
         if (v === c || v.dead || v.containedIn || Math.abs(v.x - c.x) > reach || Math.abs(v.y - c.y) > reach) continue;
-        if (!this.canCrush(c, v) || this.isAirborne(v)) continue;
+        if (v.template.treeTopple || !this.canCrush(c, v) || this.isAirborne(v)) continue;
         const dx = v.x - c.x;
         const dy = v.y - c.y;
         if (v.template.squishable) {
@@ -6841,7 +7608,7 @@ export class Game {
 
   /** RailroadBehavior::update for both engine frames of this sim frame. */
   private updateRailroad(o: GameObject): void {
-    for (let sub = 0; sub < 2 && !o.dead; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK && !o.dead; sub++) {
       this.railroadFrame(o);
     }
   }
@@ -6929,8 +7696,8 @@ export class Game {
   }
 
   /** A train sound event at a car (clickety-clack, whistle, impacts). */
-  private railSound(o: { x: number; y: number; z: number }, event: string | undefined): void {
-    if (event) this.events.push({ t: 'sound', event, x: o.x, y: o.y, z: o.z });
+  private railSound(o: { x: number; y: number; z: number; owner?: number }, event: string | undefined): void {
+    if (event) this.events.push({ t: 'sound', event, x: o.x, y: o.y, z: o.z, owner: o.owner });
   }
 
   /**
@@ -7549,8 +8316,12 @@ export class Game {
     const shown = extraRadius || fx ? { ...w, radius: Math.max(w.radius, w.secondaryRadius) + extraRadius, detonationFx: fx ?? w.detonationFx } : w;
     // Weapons going off in place (fields, death weapons) show their FireFX there too.
     this.events.push({ t: 'impact', weapon: shown, x, y, z: terrainHeight(this.map, x, y), atSource: true });
-    this.splash(w, x, y, w.damage, w.secondaryDamage, extraRadius, owner, shooter, 8);
+    const source = this.byId.get(shooter);
+    const damageBonus = source ? this.bonusOf(source, w).damage : 1;
+    this.splash(w, x, y, w.damage * damageBonus, w.secondaryDamage * damageBonus, extraRadius, owner, shooter, 8);
     this.weaponOcls(w, owner, x, y);
+    const blast = w.projectile ? this.templates.thing(w.projectile)?.neutronBlast : undefined;
+    if (blast) this.neutronBlast(blast, owner, x, y);
   }
 
   /** FireOCL / ProjectileDetonationOCL: fire fields, poison pools, radiation, fire walls. */
@@ -7619,7 +8390,7 @@ export class Game {
   private updateTumble(o: GameObject): void {
     const t = o.tumble!;
     const GRAVITY = -64 / 900;
-    for (let sub = 0; sub < 2; sub++) {
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
       const ground = terrainHeight(this.map, o.x, o.y);
       const onGround = o.z <= ground + 0.5;
       if (onGround) {
@@ -7674,67 +8445,154 @@ export class Game {
     }
   }
 
-  private splash(w: WeaponTemplate, x: number, y: number, primary: number, secondary: number, extra: number, owner: number, shooter: number, minRadius = 0): void {
+  private splash(w: WeaponTemplate, x: number, y: number, primary: number, secondary: number, extra: number, owner: number, shooter: number, minRadius = 0, primaryVictim = 0, z = terrainHeight(this.map, x, y)): void {
+    if (primaryVictim < 0) {
+      const target = this.get(primaryVictim);
+      if (target) this.damage(target, primary, w.damageType, owner, shooter, w.deathType, w.damageStatus);
+    }
     const inner = Math.max(w.radius, minRadius) + extra;
     const outer = Math.max(inner, w.secondaryRadius > 0 ? w.secondaryRadius + extra : 0);
+    for (const p of [...this.projectiles]) {
+      if (-p.id === primaryVictim || p.health <= 0) continue;
+      const allied = this.allied(owner, p.owner);
+      if (w.radiusAffects.has('NOT_AIRBORNE') && p.z - terrainHeight(this.map, p.x, p.y) > -9 * GRAVITY_PER_FRAME) continue;
+      if (!w.radiusAffects.has(allied ? 'ALLIES' : owner < 0 || p.owner < 0 ? 'NEUTRALS' : 'ENEMIES')) continue;
+      const d = Math.hypot(p.x - x, p.y - y, p.z - z);
+      const radius = p.template.geometry.major;
+      const damage = d <= inner + radius ? primary : d <= outer + radius ? secondary : 0;
+      if (damage > 0) this.damage(this.projectileTarget(p), damage, w.damageType, owner, shooter, w.deathType, w.damageStatus);
+    }
+    // Death weapons run after their source has been marked dead; it still supplies the
+    // template for NOT_SIMILAR (terrorists must not set off their fellow terrorists).
+    const source = this.byId.get(shooter);
+    const affects = w.radiusAffects;
     for (const o of this.objects) {
-      if (o.dead || o.containedIn || o.id === shooter) continue;
+      if (o.dead || o.containedIn) continue;
+      // HazardFieldCoreWeapon de-duplicates fields. A smaller puddle must not erase an
+      // Anthrax/contamination field (upstream issue 55). Dedicated cleanup keeps its damage.
+      if (w.damageType === 'HAZARD_CLEANUP' && source?.template.kindOf.has('CLEANUP_HAZARD') && o.template.kindOf.has('CLEANUP_HAZARD')) {
+        const radius = (t: ThingTemplate): number => Math.max(0, ...t.periodicWeapons.filter((p) => p.weapon.damageType !== 'HAZARD_CLEANUP').map((p) => Math.max(p.weapon.radius, p.weapon.secondaryRadius)));
+        if (radius(source.template) < radius(o.template)) continue;
+      }
+      // WeaponTemplate::dealDamageInternal: a direct target bypasses the radius filters.
+      if (o.id !== primaryVictim) {
+        if (o.id === shooter && !affects.has('SELF')) continue;
+        const allied = this.allied(owner, o.owner);
+        if (affects.has('NOT_SIMILAR') && allied && source?.template.name === o.template.name) continue;
+        // Thing::isSignificantlyAboveTerrain uses three frames of falling under gravity;
+        // this also protects hovering drones and airborne infantry from ground hazards.
+        if (affects.has('NOT_AIRBORNE') && o.z - terrainHeight(this.map, o.x, o.y) > -9 * GRAVITY_PER_FRAME) continue;
+        const relation = allied ? 'ALLIES' : owner < 0 || o.owner < 0 ? 'NEUTRALS' : 'ENEMIES';
+        if (!affects.has(relation)) continue;
+      }
       const edge = this.radiusOf(o);
       const d2 = dist2(o.x, o.y, x, y);
       const ri = inner + edge;
       const ro = outer + edge;
       if (d2 <= ri * ri) {
-        this.damage(o, primary, w.damageType, owner, shooter, w.deathType);
+        this.damage(o, primary, w.damageType, owner, shooter, w.deathType, w.damageStatus);
         if (w.shockWave) this.applyShock(o, w, x, y);
       } else if (secondary > 0 && d2 <= ro * ro) {
-        this.damage(o, secondary, w.damageType, owner, shooter, w.deathType);
+        this.damage(o, secondary, w.damageType, owner, shooter, w.deathType, w.damageStatus);
         if (w.shockWave) this.applyShock(o, w, x, y);
       }
     }
   }
 
-  /** Whether `by`'s side can see (and so target) `o`: stealthed enemies need a detector. */
-  canSee(by: GameObject, o: GameObject): boolean {
-    return !o.stealthed || o.owner === by.owner || o.detectedUntil > this.frame;
+  /** The same original clearing radius drives rendering and automatic target acquisition. */
+  shroudRadius(o: GameObject): number {
+    if (o.shroudRange !== undefined) return o.shroudRange;
+    const t = o.template;
+    const radius = t.block.num('ShroudClearingRange', t.visionRange || 0);
+    const scaled = t.visionRange ? radius * this.visionOf(o) / t.visionRange : radius;
+    return o.built < 1 ? Math.min(scaled, 60) : scaled;
   }
 
-  /** StealthUpdate (hide when idle long enough) and StealthDetectorUpdate (reveal enemies). */
+  /** PartitionFilterFogged: human automatic targeting requires shared, currently clear sight. */
+  isUnfoggedAt(viewer: number, x: number, y: number): boolean {
+    const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
+    for (const o of this.objects) {
+      if (o.dead || o.containedIn || o.hijacking || (o.owner !== viewer && !this.visionSharedWith(o, viewer))) continue;
+      const radius = this.shroudRadius(o) / CELL;
+      if (radius <= 0) continue;
+      const dx = Math.floor(o.x / CELL) - cx, dy = Math.floor(o.y / CELL) - cy;
+      if (dx * dx + dy * dy <= radius * radius) return true;
+    }
+    return false;
+  }
+
+  /** Whether `by`'s side can see (and so target) `o`: stealthed enemies need a detector. */
+  canSee(by: GameObject, o: GameObject): boolean {
+    return !!o.disguise || !this.isConcealedFrom(o, by.owner);
+  }
+
+  /** Concealment is shared by targeting, the world, radar, and object-attached effects. */
+  isConcealedFrom(o: GameObject, viewer: number): boolean {
+    return o.stealthed && !this.allied(o.owner, viewer) && o.owner !== viewer && o.detectedUntil <= this.frame;
+  }
+
+  /** GarrisonContain hides a building's occupation when every occupant has STEALTH_GARRISON. */
+  hidesGarrison(o: GameObject, viewer: number): boolean {
+    if (this.allied(o.owner, viewer) || o.template.container?.kind !== 'garrison' || !o.neutralHome || !o.passengers.length) return false;
+    return o.passengers.every((id) => {
+      const p = this.get(id);
+      return p?.template.kindOf.has('STEALTH_GARRISON') && p.detectedUntil <= this.frame;
+    });
+  }
+
+  apparentOwner(o: GameObject, viewer: number): number {
+    if (this.hidesGarrison(o, viewer)) return -1;
+    return o.disguise ? o.disguiseOwner : o.owner;
+  }
+
+  stealthRules(o: GameObject): ThingTemplate['stealth'] {
+    if (!o.template.stealth?.rider) return o.template.stealth;
+    return this.get(o.passengers[0] ?? 0)?.template.stealth;
+  }
+
+  /** StealthUpdate and all StealthDetectorUpdate modules, with their original filters. */
   private updateStealth(): void {
     for (const o of this.objects) {
-      const st = o.template.stealth;
-      if (o.dead || !st || !o.stealthEnabled || o.containedIn || o.built < 1) {
+      const st = this.stealthRules(o);
+      const rider = o.template.stealth?.rider ? this.get(o.passengers[0] ?? 0) : undefined;
+      const container = this.get(o.containedIn);
+      if (o.dead || !st || !(rider ? rider.stealthEnabled : o.stealthEnabled) || (o.containedIn && container?.template.container?.kind !== 'garrison') || o.built < 1) {
         o.stealthed = false;
         continue;
       }
+      const fired = this.frame - o.lastFireFrame <= 1;
+      const firingSlot = ['FIRING_PRIMARY', 'FIRING_SECONDARY', 'FIRING_TERTIARY'][o.lastFireSlot ?? 0]!;
       const breaks =
-        (st.forbidden.has('MOVING') && o.moving) ||
-        (st.forbidden.has('ATTACKING') && o.order.kind === 'attack') ||
-        ((st.forbidden.has('FIRING_PRIMARY') || st.forbidden.has('ATTACKING')) && this.frame - o.lastFireFrame < SIM_HZ);
+        (st.forbidden.has('MOVING') && o.moving && o.speed > st.moveThreshold) ||
+        (st.forbidden.has('ATTACKING') && (o.order.kind === 'attack' || o.order.kind === 'attackPos')) ||
+        ((st.forbidden.has(firingSlot) || st.forbidden.has('FIRING_WEAPON') || st.forbidden.has('ATTACKING')) && fired) ||
+        (st.forbidden.has('USING_ABILITY') && o.order.kind === 'ability' && (o.order.phase === 'prep' || o.order.phase === 'pack')) ||
+        (st.forbidden.has('TAKING_DAMAGE') && this.frame - o.lastDamageFrame <= 1);
       if (breaks) {
         o.stealthed = false;
         o.stealthDelay = st.delayFrames;
       } else if (o.stealthDelay > 0) {
         o.stealthDelay--;
-      } else {
-        o.stealthed = true;
-      }
-    }
-    this.updateDisguises();
-    if (this.frame % 5 !== 0) {
-      return;
+      } else o.stealthed = true;
     }
     for (const d of this.objects) {
-      const range = d.template.detectorRange;
-      if (!range || !d.detectorEnabled || d.dead || d.built < 1 || d.containedIn || d.owner < 0) {
-        continue;
-      }
-      const r2 = range * range;
-      for (const o of this.objects) {
-        if (o.stealthed && this.isEnemy(d, o) && dist2(d.x, d.y, o.x, o.y) <= r2) {
-          o.detectedUntil = this.frame + 8;
+      if (!d.detectorEnabled || d.dead || d.sell || d.built < 1 || d.owner < 0 || this.isDisabled(d)) continue;
+      const container = this.get(d.containedIn);
+      const next = d.detectorNext ??= [];
+      d.template.detectors.forEach((detector, i) => {
+        if (this.frame < (next[i] ?? 0)) return;
+        next[i] = this.frame + detector.rate;
+        if (container && (this.isDisabled(container) || (container.template.container?.kind === 'garrison' ? !detector.garrisoned : !detector.contained))) return;
+        const range = detector.range || this.visionOf(d);
+        for (const o of this.objects) {
+          const hiddenGarrison = o.template.kindOf.has('STEALTH_GARRISON') && this.get(o.containedIn)?.template.container?.kind === 'garrison';
+          if (o.dead || (!o.stealthed && !o.disguise && !hiddenGarrison) || this.allied(d.owner, o.owner) || d.owner === o.owner) continue;
+          if (!detector.required.every((k) => o.template.kindOf.has(k)) || detector.forbidden.some((k) => o.template.kindOf.has(k))) continue;
+          if (dist2(d.x, d.y, o.x, o.y) <= range * range) o.detectedUntil = Math.max(o.detectedUntil, this.frame + detector.rate + 1);
         }
-      }
+      });
     }
+    this.updateDisguises();
   }
 
   /**
@@ -7839,7 +8697,7 @@ export class Game {
   }
 
   /** Best weapon set for the object's current conditions (most matching conditions wins). */
-  weaponsOf(o: GameObject): WeaponSet {
+  weaponsOf(o: GameObject, clearing = false): WeaponSet {
     let best: WeaponSet = {
       conditions: [],
       primary: o.template.primary,
@@ -7851,7 +8709,7 @@ export class Game {
     };
     let bestCount = -1;
     for (const set of o.template.weaponSets) {
-      if (set.conditions.every((c) => o.weaponFlags.has(c)) && set.conditions.length > bestCount) {
+      if (set.conditions.every((c) => o.weaponFlags.has(c) || (c === 'MINE_CLEARING_DETAIL' && o.template.isDozer && (clearing || !['construct', 'repair', 'gather'].includes(o.order.kind)))) && set.conditions.length > bestCount) {
         best = set;
         bestCount = set.conditions.length;
       }
@@ -7880,21 +8738,30 @@ export class Game {
     const apply = (flag: string): void => {
       for (const b of [global.get(flag), w.bonuses.get(flag)]) {
         if (b) {
-          damage *= b.damage;
-          range *= b.range;
-          rate *= b.rate;
+          // WeaponBonus::appendBonuses adds increments from every active condition.
+          damage += b.damage - 1;
+          range += b.range - 1;
+          rate += b.rate - 1;
         }
       }
     };
-    for (const flag of o.bonusFlags) {
-      apply(flag);
-    }
-    if (o.level > 0) {
-      apply(['', 'VETERAN', 'ELITE', 'HERO'][o.level]!);
-    }
+    // Source flags are a bitset: a container cannot apply the same condition twice.
+    const flags = new Set(o.bonusFlags);
+    if (o.level > 0) flags.add(['', 'VETERAN', 'ELITE', 'HERO'][o.level]!);
     const home = o.containedIn ? this.byId.get(o.containedIn) : undefined;
-    if (home?.template.container?.kind === 'garrison') {
-      apply('GARRISONED');
+    if (home?.template.container?.kind === 'garrison') flags.add('GARRISONED');
+    for (const flag of flags) apply(flag);
+    // Original bug #56: at fast veterancy rates, salvage lowers damage while the
+    // one-frame firing floor prevents any compensating rate increase. Keep upgraded
+    // ground guns at least as effective as the unmodified gun under the same bonuses.
+    if (o.template.name === 'GLAVehicleQuadCannon' && (w.name === 'QuadCannonGunUpgradeOne' || w.name === 'QuadCannonGunUpgradeTwo')) {
+      const base = this.templates.weapon('QuadCannonGun');
+      if (base && w.damage > 0) {
+        const original = this.bonusOf(o, base);
+        const basePeriod = Math.max(1, Math.floor(base.delayFrames / Math.max(0.01, original.rate)));
+        const period = Math.max(1, Math.floor(w.delayFrames / Math.max(0.01, rate)));
+        damage = Math.max(damage, base.damage * original.damage * period / (basePeriod * w.damage));
+      }
     }
     return { damage, range, rate };
   }
@@ -8012,7 +8879,7 @@ export class Game {
           // RadarUpgrade::upgradeImplementation: Player::addRadar, and RadarUpdate::extendRadar.
           o.radar = { proof: m.block.bool('DisableProof', false), extendDoneAt: 0 };
           if (o.template.radarExtendFrames !== undefined) {
-            o.radar.extendDoneAt = this.frame * 2 + 1 + o.template.radarExtendFrames;
+            o.radar.extendDoneAt = this.frame * ENGINE_FRAMES_PER_TICK + 1 + o.template.radarExtendFrames;
             o.modelFlags.add('RADAR_EXTENDING');
           }
           break;
@@ -8216,7 +9083,7 @@ export class Game {
    */
   private updateMines(): void {
     let movers: GameObject[] | undefined;
-    const now = this.frame * 2 + 1;
+    const now = this.frame * ENGINE_FRAMES_PER_TICK + 1;
     for (const o of this.objects) {
       const st = o.mine;
       if (!st || o.dead) continue;
@@ -8230,7 +9097,7 @@ export class Game {
         }
       }
       if (st.draining) {
-        this.damage(o, ((o.maxHealth * d.drainPerSecond) / 30) * 2, 'UNRESISTABLE', o.owner, o.id, 'NORMAL');
+        this.damage(o, ((o.maxHealth * d.drainPerSecond) / 30) * ENGINE_FRAMES_PER_TICK, 'UNRESISTABLE', o.owner, o.id, 'NORMAL');
         if (o.dead) continue;
       }
       if (st.remaining <= 0) continue;
@@ -8249,6 +9116,7 @@ export class Game {
   private mineCollide(o: GameObject, u: GameObject): void {
     const st = o.mine!;
     const d = o.template.minefield!;
+    if (u.order.kind === 'attack' && this.get(u.order.target) && this.weaponsOf(u).primary?.damageType === 'DISARM') return;
     if (!d.workersDetonate && u.template.kindOf.has('INFANTRY') && u.template.kindOf.has('DOZER')) return;
     const rel = u.owner === o.owner ? 'allies' : u.owner < 0 || o.owner < 0 ? 'neutral' : this.isEnemy(o, u) ? 'enemies' : 'allies';
     if (!d.detonatedBy[rel]) return;
@@ -8290,6 +9158,7 @@ export class Game {
       st.ignoreDamage = false;
     }
     o.masked = st.remaining === 0;
+    if (o.masked) o.modelFlags.add('RUBBLE'); else o.modelFlags.delete('RUBBLE');
   }
 
   /**
@@ -8313,6 +9182,7 @@ export class Game {
     }
     if (st.remaining === 0 && st.regenerates && o.health < MINE_MIN_HEALTH) o.health = MINE_MIN_HEALTH;
     o.masked = st.remaining === 0;
+    if (o.masked) o.modelFlags.add('RUBBLE'); else o.modelFlags.delete('RUBBLE');
   }
 
   private commandUpgrade(slot: number, id: number, name: string): void {
@@ -8367,7 +9237,14 @@ export class Game {
   }
 
   isEnemy(a: GameObject, b: GameObject): boolean {
-    return a.owner >= 0 && b.owner >= 0 && a.owner !== b.owner && !this.allied(a.owner, b.owner);
+    const owner = this.hidesGarrison(b, a.owner) ? -1 : b.owner;
+    return a.owner >= 0 && owner >= 0 && a.owner !== owner && !this.allied(a.owner, owner);
+  }
+
+  /** Disguise changes automatic targeting and cursors, not damage or mine ownership. */
+  appearsEnemy(a: GameObject, b: GameObject): boolean {
+    const owner = this.apparentOwner(b, a.owner);
+    return a.owner >= 0 && owner >= 0 && a.owner !== owner && !this.allied(a.owner, owner);
   }
 
   /** Lobby teammates (the same non-zero team). */
@@ -8404,12 +9281,38 @@ export class Game {
    * outside MinimumAttackRange makes the pass-over / turn-around runs. HOVER stops in range and
    * turns in place to aim.
    */
-  private attackFromAir(o: GameObject, loco: LocomotorTemplate, weapon: WeaponTemplate, target: GameObject, reach: number, d2: number): void {
+  private attackFromAir(o: GameObject, loco: LocomotorTemplate, weapon: WeaponTemplate, target: GameObject | Point, reach: number, d2: number): void {
+    // Weapon::computeApproachTarget: leave the minimum range before aiming.
+    // Airborne units cross to the opposite side when that avoids a 180° turn.
+    if (!o.airAttackApproach && weapon.minRange > 0 && d2 < weapon.minRange * weapon.minRange) {
+      let away = d2 > 0.001 ? datan2(o.y - target.y, o.x - target.x) : o.angle;
+      if (Math.abs(wrapAngle(o.angle - away - Math.PI)) < Math.PI / 2) away = wrapAngle(away + Math.PI);
+      const band = (this.rangeOf(o, weapon) + weapon.minRange) / 2 + this.radiusOf(o) + ('id' in target ? this.radiusOf(target) : 0);
+      o.airAttackApproach = {
+        x: Math.max(10, Math.min(this.map.playableWidth - 10, target.x + dcos(away) * band)),
+        y: Math.max(10, Math.min(this.map.playableHeight - 10, target.y + dsin(away) * band)),
+      };
+      o.flight = undefined;
+    }
+    if (o.airAttackApproach) {
+      const p = o.airAttackApproach;
+      if (this.fly(o, loco, p.x, p.y, 0)) {
+        o.airAttackApproach = undefined;
+        o.flight = undefined;
+      }
+      return;
+    }
     const heading = datan2(target.y - o.y, target.x - o.x);
     const inRange = d2 <= reach * reach && d2 >= weapon.minRange * weapon.minRange;
     let aimed: boolean;
     if (loco.appearance === 'WINGS') {
-      this.fly(o, loco, target.x, target.y, 0);
+      // AIAttackAimAtTargetState uses POSITION_EXPLICIT, not a flight path.
+      // A path stops updating once we pass its endpoint, which strands an
+      // aircraft that reaches the victim before it has finished aiming.
+      o.flight = undefined;
+      for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+        this.airStep(o, loco, { x: target.x, y: target.y, z: 0, onPath: 0, speed: Infinity });
+      }
       // AIAttackAimAtTargetState: within max(AcceptableAimDelta, ~2°) of the victim.
       aimed = Math.abs(wrapAngle(heading - o.angle)) < Math.max(0.035, weapon.aimDelta);
     } else if (d2 > reach * reach) {
@@ -8421,8 +9324,9 @@ export class Game {
       this.holdAir(o, loco);
       aimed = o.template.hasTurret ? Math.abs(wrapAngle(heading - o.angle - o.turretAngle)) < 0.2 : this.turnToward(o, heading);
     }
-    if (inRange && aimed && this.cooldownOf(o, this.slotOf(o, weapon)) <= 0 && this.preAttackDone(o, weapon, target.id)) {
-      this.fire(o, weapon, target);
+    const victim = 'id' in target ? target : undefined;
+    if (inRange && aimed && this.cooldownOf(o, this.slotOf(o, weapon)) <= 0 && this.preAttackDone(o, weapon, victim?.id ?? -1)) {
+      this.fire(o, weapon, victim, target);
     }
   }
 
@@ -8446,8 +9350,9 @@ export class Game {
     const needed =
       w.preAttackType === 'PER_CLIP' ? w.clipSize <= 0 || this.clipOf(o, this.slotOf(o, w)) >= w.clipSize : w.preAttackType === 'PER_ATTACK' ? o.shotsAtTarget === 0 : true;
     if (!needed) return true;
-    const bonus = this.bonusOf(o, w);
-    o.preAttackUntil = this.frame + Math.max(1, Math.round(w.preAttackFrames / Math.max(0.01, bonus.rate)));
+    // WeaponTemplate::getPreAttackDelay uses PRE_ATTACK, not RATE_OF_FIRE.
+    // Shipped rules do not supply PRE_ATTACK bonuses.
+    o.preAttackUntil = this.frame + w.preAttackFrames;
     return false;
   }
 
@@ -8482,13 +9387,12 @@ export class Game {
    * PreferredAgainst slots always win. With nothing ready, the best unready one.
    */
   weaponFor(o: GameObject, target: GameObject): WeaponTemplate | undefined {
-    const air = this.isAirborneTarget(target);
-    const set = this.weaponsOf(o);
+    const set = this.weaponsOf(o, this.isMine(target));
     const slots = [set.primary, set.secondary, set.tertiary];
     // A locked slot is the only choice (WeaponSet::chooseBestWeaponForTarget keeps the lock).
     if (o.weaponLock >= 0 && slots[o.weaponLock]) {
       const w = slots[o.weaponLock]!;
-      return (air ? w.antiAir : w.antiGround) && w.damage > 0 && this.withinPitch(o, w, target) && this.canHurt(w, target) ? w : undefined;
+      return this.weaponTargetsKind(w, target) && w.damage > 0 && this.withinPitch(o, w, target) && this.canHurt(w, target) ? w : undefined;
     }
     let best: WeaponTemplate | undefined;
     let bestDamage = -1;
@@ -8498,7 +9402,7 @@ export class Game {
       const w = slots[i];
       if (!w || !set.autoChoose[i]) continue;
       if (w.clipSize > 0 && w.autoReload !== 'YES' && this.clipOf(o, i) <= 0) continue;
-      if (!(air ? w.antiAir : w.antiGround) || w.damage <= 0) continue;
+      if (!this.weaponTargetsKind(w, target) || w.damage <= 0) continue;
       if (!this.withinPitch(o, w, target) || !this.canHurt(w, target)) continue;
       let damage = this.estimateDamage(w, target);
       let ready = this.cooldownOf(o, i) <= 0;
@@ -8520,6 +9424,29 @@ export class Game {
     return best ?? backup;
   }
 
+  /** Internal launchers (SCUD Storm, etc.) cannot be unlocked through forged player commands. */
+  private hasWeaponCommand(o: GameObject, command: string, slot: number): boolean {
+    return this.templates.commandButtons(o.commandSet).some((b) => b.command === command && b.weaponSlot === slot);
+  }
+
+  /** A player force-attack keeps an explicit weapon switch (e.g. Ranger flashbangs). */
+  forceFireSlot(o: GameObject, target?: GameObject): number | undefined {
+    if (o.containedIn || o.unselectable) return undefined;
+    if (target) {
+      const w = this.weaponFor(o, target);
+      return w ? this.slotOf(o, w) : undefined;
+    }
+    const set = this.weaponsOf(o);
+    const slots = [set.primary, set.secondary, set.tertiary];
+    const available = (slot: number): boolean => {
+      const w = slots[slot];
+      return !!w && w.antiGround && w.damage > 0 && (w.clipSize <= 0 || w.autoReload === 'YES' || this.clipOf(o, slot) > 0);
+    };
+    if (o.weaponLock >= 0) return available(o.weaponLock) ? o.weaponLock : undefined;
+    const slot = slots.findIndex((_, i) => set.autoChoose[i] && available(i));
+    return slot >= 0 ? slot : undefined;
+  }
+
   /**
    * Weapon::processRequestAssistance: same-type batteries of ours within RequestAssistRange whose
    * weapon is ready lock their assisting slot and fire AssistingClipSize shots at our victim.
@@ -8528,7 +9455,7 @@ export class Game {
     const r2 = w.requestAssist * w.requestAssist;
     for (const h of this.objects) {
       const a = h.template.assist;
-      if (!a || h === o || h.dead || h.owner !== o.owner || h.template !== o.template || h.built < 1 || h.disabledUntil > this.frame) continue;
+      if (!a || h === o || h.dead || h.owner !== o.owner || h.template !== o.template || h.built < 1 || this.isDisabled(h)) continue;
       if (dist2(h.x, h.y, o.x, o.y) > r2) continue;
       // isFreeToAssist: its current weapon is ready to fire.
       const current = h.order.kind === 'attack' ? (h.order.lockedSlot ?? 0) : 0;
@@ -8538,13 +9465,28 @@ export class Game {
     }
   }
 
+  /** WeaponSet::getVictimAntiMask: missile kinds take precedence over flight/ground state. */
+  private weaponTargetsKind(w: WeaponTemplate, target: GameObject): boolean {
+    const kinds = target.template.kindOf;
+    if (kinds.has('SMALL_MISSILE')) return !!w.antiSmallMissile;
+    if (kinds.has('BALLISTIC_MISSILE')) return !!w.antiBallisticMissile;
+    if (kinds.has('PROJECTILE')) return !!w.antiProjectile;
+    if (this.isMine(target)) return w.antiMine || w.antiGround;
+    if (!this.isAirborneTarget(target)) return w.antiGround;
+    if (kinds.has('VEHICLE')) return w.antiAir;
+    if (kinds.has('INFANTRY')) return !!w.antiAirInfantry;
+    if (kinds.has('PARACHUTE')) return !!w.antiParachute;
+    return false;
+  }
+
   /** Whether a specific weapon can engage the target (anti mask, pitch, armor). */
   private canUseOn(o: GameObject, w: WeaponTemplate, target: GameObject): boolean {
-    return (this.isAirborneTarget(target) ? w.antiAir : w.antiGround) && w.damage > 0 && this.withinPitch(o, w, target) && this.canHurt(w, target);
+    return this.weaponTargetsKind(w, target) && w.damage > 0 && this.withinPitch(o, w, target) && this.canHurt(w, target);
   }
 
   /** Weapon::estimateWeaponDamage: damage after the victim's armor. */
   private estimateDamage(w: WeaponTemplate, target: GameObject): number {
+    if (w.damageType === 'DISARM') return this.isMine(target) && !target.masked ? 1 : 0;
     if (w.damageType === 'UNRESISTABLE') return w.damage;
     const armor = this.armorOf(target);
     return w.damage * (armor.get(w.damageType) ?? armor.get('DEFAULT') ?? 1);
@@ -8560,7 +9502,25 @@ export class Game {
    * Weapon::estimateWeaponDamage > 0: armor must let some damage through, except flame vs
    * shrubbery and AllowAttackGarrisonedBldgs vs occupied garrisons; snipers need someone home.
    */
+  private nearestMine(x: number, y: number, range: number, eligible: (t: GameObject) => boolean): GameObject | undefined {
+    let best: GameObject | undefined;
+    let distance = range * range;
+    for (const t of this.objects) {
+      if (t.dead || t.containedIn || !this.isMine(t)) continue;
+      const d = dist2(x, y, t.x, t.y);
+      if (d <= distance && eligible(t)) { best = t; distance = d; }
+    }
+    return best;
+  }
+
+  private isMine(o: GameObject): boolean {
+    return ['MINE', 'BOOBY_TRAP', 'DEMOTRAP'].some((k) => o.template.kindOf.has(k));
+  }
+
   private canHurt(w: WeaponTemplate, target: GameObject): boolean {
+    if (w.damageType === 'DISARM') return this.isMine(target) && !target.masked;
+    if (w.damageType.startsWith('SUBDUAL_') && !target.template.subdual) return false;
+    if (w.damageType === 'KILL_GARRISONED' && (!target.passengers.length || target.template.container?.immuneToClear)) return false;
     if (w.damageType === 'FLAME' && target.template.kindOf.has('SHRUBBERY')) return true;
     if (w.damageType === 'SNIPER' && target.template.isStructure && target.template.container) {
       if (!this.objects.some((x) => x.containedIn === target.id && !x.dead)) return false;
@@ -8606,18 +9566,25 @@ export class Game {
     let bestD = range * range;
     // Cheap box reject first (structures can be big: their radius is subtracted below).
     const box = range + 250;
-    for (const t of this.objects) {
+    const intercepts = [lockedWeapon ?? set.primary, ...(!lockedWeapon ? [set.secondary, set.tertiary] : [])].some((w) => w && (w.antiSmallMissile || w.antiBallisticMissile || w.antiProjectile));
+    const candidates = intercepts ? [...this.objects, ...this.projectiles.map((p) => this.projectileTarget(p))] : this.objects;
+    for (const t of candidates) {
       if (Math.abs(t.x - o.x) > box || Math.abs(t.y - o.y) > box) continue;
       // Mines carry OBJECT_STATUS_NO_ATTACK_FROM_AI; paratroopers are inside their (unattackable) chute.
-      if (t.dead || t.containedIn || t.masked || t.mine || t.para || t.template.kindOf.has('PARACHUTE') || !this.isEnemy(o, t) || t.template.immortal || !this.canSee(o, t)) {
+      if (t.dead || t.containedIn || t.masked || t.mine || t.para || t.template.kindOf.has('PARACHUTE') || !this.appearsEnemy(o, t) || t.template.immortal || !this.canSee(o, t)) {
         continue;
       }
+      const armedContainer = t.template.container && (this.weaponsOf(t).primary || ((t.template.container.passengersFire || t.passengersFire) && t.passengers.some((id) => {
+        const passenger = this.get(id);
+        return passenger && !passenger.dead && this.weaponsOf(passenger).primary;
+      })));
+      if (t.template.isStructure && !o.template.autoAttackBuildings && !t.template.kindOf.has('FS_BASE_DEFENSE') && !armedContainer) continue;
       const w = lockedWeapon ?? this.weaponFor(o, t);
       if (!w || (lockedWeapon && !this.canUseOn(o, lockedWeapon, t))) continue;
       const d = dist2(o.x, o.y, t.x, t.y) - this.radiusOf(t) * this.radiusOf(t);
       // Prefer units over structures by weighting structure distance.
       const score = t.template.isStructure ? d * 1.5 + 100 : d;
-      if (score < bestD) {
+      if (score < bestD && this.isUnfoggedAt(o.owner, t.x, t.y)) {
         bestD = score;
         best = t;
       }
@@ -8627,6 +9594,8 @@ export class Game {
 
   /** Fires at an object, or with `target` undefined at the ground point `at` (attack position). */
   private fire(o: GameObject, w: WeaponTemplate, target: GameObject | undefined, at?: { x: number; y: number }): void {
+    if ((target?.faerieFireUntil ?? 0) > this.frame) o.bonusFlags.add('TARGET_FAERIE_FIRE');
+    else o.bonusFlags.delete('TARGET_FAERIE_FIRE');
     o.lastFireFrame = this.frame;
     const tx = target ? target.x : at!.x;
     const ty = target ? target.y : at!.y;
@@ -8642,7 +9611,10 @@ export class Game {
       return;
     }
     const bonus = this.bonusOf(o, w);
-    const delay = Math.max(1, Math.round(w.delayFrames / bonus.rate));
+    const baseDelay = w.delayMaxFrames !== undefined && w.delayMaxFrames > w.delayFrames
+      ? w.delayFrames + Math.floor(this.rng.next() * (w.delayMaxFrames - w.delayFrames + 1))
+      : w.delayFrames;
+    const delay = Math.max(1, Math.floor(baseDelay / Math.max(0.01, bonus.rate)));
     const weapons = this.weaponsOf(o);
     const index = this.slotOf(o, w);
     let reload = delay;
@@ -8651,7 +9623,7 @@ export class Game {
       // Empty clips stay empty while reloading (launchers show their missiles missing);
       // RETURN_TO_BASE / NO clips stay empty until rearmed — or for good.
       this.setClip(o, index, Math.max(0, left));
-      if (left <= 0 && w.autoReload === 'YES') reload = Math.max(w.clipReloadFrames, delay);
+      if (left <= 0 && w.autoReload === 'YES') reload = Math.max(Math.floor(w.clipReloadFrames / Math.max(0.01, bonus.rate)), delay);
     }
     this.setCooldown(o, index, reload);
     // ShareWeaponReloadTime: every slot waits out the same reload.
@@ -8785,7 +9757,7 @@ export class Game {
     decoyFor: (victim: number): number => this.decoyFor(victim),
   };
 
-  /** Two engine frames of projectile flight per sim frame, with collisions and detonation. */
+  /** Engine-frame projectile flight, with collisions and detonation. */
   private updateProjectiles(): void {
     if (this.flares.size) this.updateFlares();
     if (!this.projectiles.length) return;
@@ -8796,14 +9768,19 @@ export class Game {
       p.py = p.y;
       p.pz = p.z;
     }
-    for (let sub = 0; sub < 2; sub++) {
-      for (let i = 0; i < this.projectiles.length; i++) {
-        const p = this.projectiles[i]!;
+    for (let sub = 0; sub < ENGINE_FRAMES_PER_TICK; sub++) {
+      for (const p of [...this.projectiles]) {
+        if (!this.projectiles.includes(p)) continue;
         let result = stepProjectile(p, this.projectileWorld);
         if (result === 'fly') result = this.projectileCollision(p);
+        else if (result === 'detonate' && p.victim) {
+          const target = this.get(p.victim);
+          if (target && touches(p, target)) p.hit = target.id;
+        }
         if (result === 'fly') continue;
+        const index = this.projectiles.indexOf(p);
+        if (index >= 0) this.projectiles.splice(index, 1);
         if (result === 'detonate') this.detonateProjectile(p);
-        this.projectiles.splice(i--, 1);
       }
     }
   }
@@ -8819,6 +9796,10 @@ export class Game {
         if (this.garrisonHitKill(p, o)) return 'vanish';
         return 'detonate';
       }
+    }
+    if (p.victim < 0) {
+      const target = this.get(p.victim);
+      if (target && touches(p, target)) { p.hit = target.id; return 'detonate'; }
     }
     if (p.z <= terrainHeight(this.map, p.x, p.y) && groundHitCounts(p)) return 'detonate';
     return 'fly';
@@ -8841,7 +9822,7 @@ export class Game {
       killed++;
     }
     if (!killed) return false;
-    if (g.fx) this.events.push({ t: 'fx', fx: g.fx, x: building.x, y: building.y, z: building.z + building.template.geometry.height / 2 });
+    if (g.fx) this.events.push({ t: 'fx', fx: g.fx, owner: building.owner, x: building.x, y: building.y, z: building.z + building.template.geometry.height / 2 });
     return true;
   }
 
@@ -8852,8 +9833,8 @@ export class Game {
     // Planes resting on an airfield: shots meant for a plane holding a space there pass the
     // airfield's collision geometry (WeaponTemplate::shouldProjectileCollideWith).
     if (p.victim && o.template.kindOf.has('FS_AIRFIELD') && o.parkingSpaces.includes(p.victim)) return false;
-    if (o.owner >= 0 && o.owner === p.owner && c.has('ALLIES')) return true;
-    if (o.owner >= 0 && p.owner >= 0 && o.owner !== p.owner && c.has('ENEMIES')) return true;
+    if (o.owner >= 0 && this.allied(o.owner, p.owner) && c.has('ALLIES')) return true;
+    if (o.owner >= 0 && p.owner >= 0 && !this.allied(o.owner, p.owner) && c.has('ENEMIES')) return true;
     if (o.template.isStructure) {
       if (o.owner === p.owner ? c.has('CONTROLLED_STRUCTURES') : c.has('STRUCTURES')) return true;
     }
@@ -8899,16 +9880,17 @@ export class Game {
     }
     this.historicBonus(w, p.owner, p.shooter, p.x, p.y);
     if (p.template.bunkerBuster) this.bustTheBunker(p);
+    if (deathType && p.template.neutronBlast) this.neutronBlast(p.template.neutronBlast, p.owner, p.x, p.y);
     const ground = terrainHeight(this.map, p.x, p.y);
     this.events.push({ t: 'impact', weapon: w, x: p.x, y: p.y, z: Math.max(p.z, ground) });
     this.weaponOcls(w, p.owner, p.x, p.y);
     if (w.radius > 0 || w.secondaryRadius > 0) {
       const scale = w.damage > 0 ? p.damage / w.damage : 1;
-      this.splash(w, p.x, p.y, p.damage, w.secondaryDamage * scale, 0, p.owner, p.shooter);
+      this.splash(w, p.x, p.y, p.damage, w.secondaryDamage * scale, 0, p.owner, p.shooter, 0, p.hit, p.z);
     } else {
       // No radius: only a direct hit on the object it struck does damage.
       const hit = this.get(p.hit);
-      if (hit) this.damage(hit, p.damage, w.damageType, p.owner, p.shooter, w.deathType);
+      if (hit) this.damage(hit, p.damage, w.damageType, p.owner, p.shooter, w.deathType, w.damageStatus);
     }
   }
 
@@ -8937,14 +9919,59 @@ export class Game {
     if (w.radius > 0 || w.secondaryRadius > 0) {
       // Bonuses scale both rings alike.
       const scale = w.damage > 0 ? impact.damage / w.damage : 1;
-      this.splash(w, impact.x, impact.y, impact.damage, w.secondaryDamage * scale, 0, impact.owner, impact.shooter);
+      this.splash(w, impact.x, impact.y, impact.damage, w.secondaryDamage * scale, 0, impact.owner, impact.shooter, 0, impact.target, impact.z);
     } else if (target) {
-      this.damage(target, impact.damage, w.damageType, impact.owner, impact.shooter, w.deathType);
+      this.damage(target, impact.damage, w.damageType, impact.owner, impact.shooter, w.deathType, w.damageStatus);
     }
   }
 
-  private damage(o: GameObject, amount: number, type: string, attackerOwner: number, attacker: number, deathType: string): void {
+  private damage(o: GameObject, amount: number, type: string, attackerOwner: number, attacker: number, deathType: string, status?: string): void {
+    if (o.id < 0) {
+      const p = this.projectiles.find((p) => p.id === -o.id);
+      if (!p || p.health <= 0 || p.template.immortal) return;
+      const armor = this.armorOf(o);
+      const dealt = amount * (type === 'UNRESISTABLE' || type === 'SUBDUAL_UNRESISTABLE' ? 1 : armor.get(type) ?? armor.get('DEFAULT') ?? 1);
+      if (type.startsWith('SUBDUAL_')) {
+        if (!p.template.subdual) return;
+        p.subdualDamage = Math.min(p.template.subdual.cap, (p.subdualDamage ?? 0) + dealt);
+        if (p.subdualDamage >= p.template.maxHealth && !p.jammed && p.template.flight?.kind === 'missile') {
+          const target = p.tracking ? this.get(p.victim) : undefined;
+          const scatter = p.template.flight.jamScatter ?? 75;
+          p.gx = (target?.x ?? p.gx) + (this.rng.next() * 2 - 1) * scatter;
+          p.gy = (target?.y ?? p.gy) + (this.rng.next() * 2 - 1) * scatter;
+          p.gz = terrainHeight(this.map, p.gx, p.gy);
+          p.ex = p.gx; p.ey = p.gy; p.ez = p.gz;
+          p.tracking = false;
+          p.victim = 0;
+          p.jammed = true;
+        }
+        return;
+      }
+      if (!HEALTH_DAMAGING(type)) return;
+      p.health -= dealt;
+      o.health = p.health;
+      if (p.health <= 0) {
+        o.dead = true;
+        this.projectiles.splice(this.projectiles.indexOf(p), 1);
+        this.events.push({ t: 'projectileDeath', template: p.template, x: p.x, y: p.y, z: p.z, deathType });
+        this.projectileDeathWeapons(p, deathType);
+      }
+      return;
+    }
     if (o.template.immortal || o.dead) {
+      return;
+    }
+    if (o.template.highlander && type !== 'UNRESISTABLE') amount = Math.min(amount, Math.max(0, o.health - 1));
+    // DISARM bypasses armor and removes traps without firing their death weapons.
+    if (type === 'DISARM') {
+      if (!this.isMine(o) || o.masked) return;
+      if (o.mine?.regenerates) {
+        o.health = MINE_MIN_HEALTH;
+        o.lastDamageFrame = this.frame;
+        o.mine.remaining = 0;
+        o.masked = true;
+        o.modelFlags.add('RUBBLE');
+      } else this.kill(o, 'REMOVED', true);
       return;
     }
     // HiveStructureBody::attemptDamage: listed types hit the slave (or rider) nearest the shooter.
@@ -8953,7 +9980,7 @@ export class Game {
     if (hive && shooter) {
       const slave = o.template.spawn ? this.closestSlave(o, shooter.x, shooter.y) : this.closestRider(o, shooter.x, shooter.y);
       if (slave) {
-        this.damage(slave, amount, type, attackerOwner, attacker, deathType);
+        this.damage(slave, amount, type, attackerOwner, attacker, deathType, status);
         return;
       }
       if (inNameSet(hive.swallow, type)) return;
@@ -8972,11 +9999,51 @@ export class Game {
     // ArmorTemplate::adjustDamage: UNRESISTABLE bypasses armor entirely.
     const coefficient = type === 'UNRESISTABLE' || type === 'SUBDUAL_UNRESISTABLE' ? 1 : (armor.get(type) ?? armor.get('DEFAULT') ?? 1);
     // Hold the Line (BodyModule damage scalar) on battle-plan members.
-    const planBp = type === 'HEALING' ? undefined : this.planTemplateOf(o.owner);
+    const planBp = type === 'HEALING' || !HEALTH_DAMAGING(type) ? undefined : this.planTemplateOf(o.owner);
     const planScalar = planBp && this.planMember(o, planBp) ? this.activeBattlePlans(o.owner).armor : 1;
     const dealt = Math.max(0, amount * coefficient * planScalar);
     if (o.invulnerableUntil > this.frame) return;
+    if (type === 'HEALING') { this.heal(o, dealt); return; }
+    if (type === 'STATUS') {
+      if (status === 'FAERIE_FIRE') o.faerieFireUntil = Math.max(o.faerieFireUntil ?? 0, this.frame + Math.ceil(dealt * SIM_HZ / 1000));
+      return;
+    }
+    if (type.startsWith('SUBDUAL_')) {
+      if (!o.template.subdual) return;
+      o.subdualDamage = Math.min(o.template.subdual.cap, (o.subdualDamage ?? 0) + dealt);
+      o.subdualHealAt = this.frame + o.template.subdual.healFrames;
+      return;
+    }
+    if (type === 'KILL_GARRISONED') {
+      if (o.template.container?.kind === 'garrison' && !o.template.container.immuneToClear) {
+        for (const id of [...o.passengers].slice(0, Math.floor(amount))) {
+          const victim = this.get(id);
+          if (victim) { victim.lastAttacker = attacker; this.kill(victim, deathType); }
+        }
+        o.passengers = o.passengers.filter((id) => this.get(id));
+        if (!o.passengers.length && o.neutralHome) o.owner = -1;
+      }
+      return;
+    }
+    if (type === 'KILL_PILOT') {
+      if (o.template.kindOf.has('VEHICLE')) {
+        if (o.template.container?.riders) {
+          if (o.moving) this.kill(o, deathType);
+          else {
+            const riders = [...o.passengers];
+            this.evacuate(o);
+            for (const id of riders) { const rider = this.get(id); if (rider) this.kill(rider, deathType); }
+          }
+        } else {
+          this.makeUnmanned(o);
+        }
+      }
+      return;
+    }
+    o.previousHealth = o.health;
+    const oldHealth = o.health;
     o.health -= dealt;
+    if (o.health > 0 && oldHealth > o.maxHealth * REALLY_DAMAGED_RATIO && o.health <= o.maxHealth * REALLY_DAMAGED_RATIO && o.template.container?.kind === 'garrison' && !o.template.kindOf.has('GARRISONABLE_UNTIL_DESTROYED')) this.evacuate(o);
     if (o.mine && dealt > 0) {
       this.mineHealthChanged(o, false, attacker, type);
       if (o.dead) return;
@@ -9034,6 +10101,7 @@ export class Game {
     if (o.dead) {
       return;
     }
+    this.cancelProduction(o);
     if (o.passengers.length && o.template.container?.riders) {
       // RiderChangeContain::onRemoving on a dead bike deletes the rider (bike OCLs show his death).
       for (const id of o.passengers) {
@@ -9093,6 +10161,7 @@ export class Game {
       if (chute) this.kill(chute);
     }
     this.awardExperience(o);
+    if (o.health > 0) o.previousHealth = o.health;
     o.dead = true;
     o.health = 0;
     if (o.template.parking) {
@@ -9108,16 +10177,12 @@ export class Game {
       this.checkBoobyTrap(o, undefined);
     }
     if (!quiet) {
+      if (o.template.neutronBlast && deathType !== 'REMOVED') this.neutronBlast(o.template.neutronBlast, o.owner, o.x, o.y);
       this.fireDeathWeapons(o, deathType);
-    }
-    if (o.fromPower) {
-      for (const ocl of o.template.deathOcls) {
-        this.powers.runOcl(ocl, o.owner, o.x, o.y, undefined, 'CREATE_AT_LOCATION', 1);
-      }
     }
     const slow = quiet || deathType === 'REMOVED' ? undefined : this.onDie(o, deathType);
     const topple = quiet || deathType === 'REMOVED' || !o.template.topple ? undefined : this.startTopple(o);
-    this.events.push({ t: 'death', id: o.id, template: o.template, x: o.x, y: o.y, z: o.z, angle: o.angle, owner: o.owner, deathType, simOcl: o.fromPower, slow, topple, vx: o.vx, vy: o.vy, vz: o.vz });
+    this.events.push({ t: 'death', id: o.id, template: o.template, x: o.x, y: o.y, z: o.z, angle: o.angle, owner: o.owner, deathType, simOcl: o.fromPower, slow, topple, treePose: o.treeTopple ? { ...o.treeTopple } : undefined, vx: o.vx, vy: o.vy, vz: o.vz });
   }
 
   /**
@@ -9156,8 +10221,8 @@ export class Game {
     for (const id of this.players[t.owner]?.tunnel ?? []) {
       const u = this.get(id);
       if (!u || u.health >= u.maxHealth) continue;
-      if ((this.frame - u.containedFrame) * 2 >= frames) this.heal(u, u.maxHealth);
-      else this.heal(u, (u.maxHealth / frames) * 2);
+      if ((this.frame - u.containedFrame) * ENGINE_FRAMES_PER_TICK >= frames) this.heal(u, u.maxHealth);
+      else this.heal(u, (u.maxHealth / frames) * ENGINE_FRAMES_PER_TICK);
     }
   }
 
@@ -9179,7 +10244,7 @@ export class Game {
         if (t === o || t.dead || t.containedIn) continue;
         if (h.exactMatch && t.template !== o.template) continue;
         if (h.kindOf.length && !h.kindOf.some((k) => t.template.kindOf.has(k))) continue;
-        if (h.alliesOnly && t.owner !== o.owner) continue;
+        if (h.alliesOnly && !this.allied(t.owner, o.owner)) continue;
         const reach = h.radius + ro + this.radiusOf(t);
         if (dist2(t.x, t.y, o.x, o.y) + (t.z - o.z) * (t.z - o.z) > reach * reach) continue;
         near.push(t);
@@ -9277,7 +10342,7 @@ export class Game {
   private updateSlaved(o: GameObject): void {
     const s = o.template.slaved!;
     const st = o.slave;
-    for (let k = 0; k < 2; k++) {
+    for (let k = 0; k < ENGINE_FRAMES_PER_TICK; k++) {
       if (st.wait > 0) st.wait--;
       if (st.repair === 'none') {
         if (st.wait > 0) continue;
@@ -9546,7 +10611,7 @@ export class Game {
   /** OverchargeBehavior::update: PENALTY damage of a share of max health per second while on. */
   private updateOvercharge(o: GameObject): void {
     const oc = o.template.overcharge!;
-    this.damage(o, ((o.maxHealth * oc.drainPerSecond) / 30) * 2, 'PENALTY', -1, 0, 'NORMAL');
+    this.damage(o, ((o.maxHealth * oc.drainPerSecond) / 30) * ENGINE_FRAMES_PER_TICK, 'PENALTY', -1, 0, 'NORMAL');
     if (!o.dead && o.health < o.maxHealth * oc.minHealth) this.setOvercharge(o, false);
   }
 
@@ -9573,7 +10638,7 @@ export class Game {
       u?.bonusFlags.delete('SUBLIMINAL');
     };
     const riding = t.containedIn ? this.get(t.containedIn) : undefined;
-    if (t.disabledUntil > this.frame || (riding && riding.containedIn)) {
+    if (this.isDisabled(t) || (riding && riding.containedIn)) {
       t.propagandaInside.forEach(clear);
       t.propagandaInside = [];
       return;
@@ -9582,11 +10647,11 @@ export class Game {
     if (this.engineFrame >= t.propagandaScanAt) {
       t.propagandaScanAt = this.engineFrame + Math.max(1, p.scanFrames);
       const fx = upgraded ? p.upgradedPulseFx : p.pulseFx;
-      if (fx && !(t.stealthed && riding === undefined)) this.events.push({ t: 'fx', fx, x: t.x, y: t.y, z: t.z });
+      if (fx && !(t.stealthed && riding === undefined)) this.events.push({ t: 'fx', fx, owner: t.owner, x: t.x, y: t.y, z: t.z });
       const inside: number[] = [];
       const r2 = p.radius * p.radius;
       for (const u of this.objects) {
-        if (u.dead || u.owner !== t.owner || u.template.isStructure || (u === t && !p.affectsSelf)) continue;
+        if (u.dead || !this.allied(u.owner, t.owner) || u.template.isStructure || (u === t && !p.affectsSelf)) continue;
         if (dist2(u.x, u.y, t.x, t.y) > r2) continue;
         inside.push(u.id);
       }
@@ -9602,8 +10667,8 @@ export class Game {
         u.bonusFlags.add('ENTHUSIASTIC');
         if (upgraded) u.bonusFlags.add('SUBLIMINAL');
       }
-      // Two engine frames' worth of healing per sim frame.
-      this.healFromSoleBenefactor(u, ((pct / 30) * u.maxHealth) * 2, t, Math.max(1, p.scanFrames));
+      // Convert per-engine-frame healing to the simulation tick.
+      this.healFromSoleBenefactor(u, ((pct / 30) * u.maxHealth) * ENGINE_FRAMES_PER_TICK, t, Math.max(1, p.scanFrames));
     }
   }
 
@@ -9625,7 +10690,23 @@ export class Game {
   private onDie(o: GameObject, deathType: string): NonNullable<Extract<SimEvent, { t: 'death' }>['slow']> | undefined {
     const d = o.template.dies;
     for (const m of d.createObject) {
-      if (this.dieApplies(o, m.mux, deathType)) this.powers.runDeathOcl(m.ocl, o);
+      if (!this.dieApplies(o, m.mux, deathType)) continue;
+      let made: GameObject[];
+      if (o.fromPower) {
+        const count = this.objects.length;
+        this.powers.runOcl(m.ocl, o.owner, o.x, o.y, undefined, 'CREATE_AT_LOCATION', 1, 0, o.angle);
+        made = this.objects.slice(count);
+      } else made = this.powers.runDeathOcl(m.ocl, o);
+      const replacement = made[0];
+      if (m.transferHealth && replacement) {
+        replacement.subdualDamage = o.subdualDamage;
+        replacement.subdualHealAt = o.subdualHealAt;
+        const lost = o.maxHealth - (o.previousHealth ?? o.maxHealth);
+        if (lost > 0) this.damage(replacement, lost, 'UNRESISTABLE', this.get(o.lastAttacker)?.owner ?? -1, o.lastAttacker, deathType);
+        for (const attacker of this.objects) {
+          if (attacker.order.kind === 'attack' && attacker.order.target === o.id) attacker.order.target = replacement.id;
+        }
+      }
     }
     for (const m of d.ejectPilot) {
       if (!this.dieApplies(o, m.mux, deathType)) continue;
@@ -9674,7 +10755,7 @@ export class Game {
       // Sticky charges already detonate through their death weapon.
       const sticky = o.template.stickyBomb;
       if ((weapon && !sticky) || ocl >= 0) {
-        this.deathPhases.push({ frame: this.frame + Math.ceil(at / 2), owner: o.owner, x: o.x, y: o.y, id: o.id, angle: o.angle, level: o.level, weapon: sticky ? undefined : weapon, ocl: ocl >= 0 ? m.ocl[phase]![ocl] : undefined, template: o.template });
+        this.deathPhases.push({ frame: this.frame + Math.ceil(at / ENGINE_FRAMES_PER_TICK), owner: o.owner, x: o.x, y: o.y, id: o.id, angle: o.angle, level: o.level, weapon: sticky ? undefined : weapon, ocl: ocl >= 0 ? m.ocl[phase]![ocl] : undefined, template: o.template });
       }
     }
     // HelicopterSlowDeathBehavior: a veteran-or-better crew bails out when the blades fly off.
@@ -9717,7 +10798,7 @@ export class Game {
   /** CreateCrateDie: each CrateData that passes its chance and killer tests drops a crate. */
   private dropCrates(o: GameObject, names: string[]): void {
     const killer = this.get(o.lastAttacker);
-    if (killer && killer.owner === o.owner) return;
+    if (killer && this.allied(killer.owner, o.owner)) return;
     for (const name of names) {
       const c = this.templates.rules.get('CrateData', name);
       if (!c) continue;

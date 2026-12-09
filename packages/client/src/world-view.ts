@@ -1,3 +1,4 @@
+import { SIM_HZ, ENGINE_FRAMES_PER_TICK } from '@gw/sim/templates.ts';
 import * as THREE from 'three';
 import type { Game, GameObject, SimEvent } from '@gw/sim/game.ts';
 import { terrainHeight } from '@gw/sim/map.ts';
@@ -14,6 +15,7 @@ import { Remnants } from './drawable/remnants.ts';
 import { AircraftAttitude, GroundAttitude } from './aircraft-attitude.ts';
 import { TreeSystem } from './trees.ts';
 import { ShadowDecals, shadowInfo } from './shadow-decals.ts';
+import { radiusDecalLook } from './radius-decal.ts';
 import { LaserBeams, parseLaserDraw, parseStreamDraw, StreamRibbons, type LaserDef, type StreamDef } from './laser-beams.ts';
 import { TrackMarks } from './drawable/track-marks.ts';
 import { installStencilHooks, occludeeRef, OccludedColorPass, OCCLUDER_REF, setStencilRole } from './behind-building.ts';
@@ -36,7 +38,7 @@ interface ObjectView {
   /** Visible to the player (fog, containment); the root may still be hidden when off-screen. */
   shown?: boolean;
   template: ThingTemplate;
-  prev: { x: number; y: number; z: number; angle: number; turret: number };
+  prev: { x: number; y: number; z: number; angle: number; turret: number; pitch: number };
   lastBuilt: number;
   building: number;
   lastFire: Map<string, number>;
@@ -165,7 +167,7 @@ export class WorldView {
   private propCheck = 0;
   private decalSweep = 0;
   /** RadiusDecal target markers (DeliveryDecal) currently shown. */
-  private readonly deliveryDecals: Array<{ key: string; block: RuleBlock; until: number; whileId?: number; whileAttacking?: boolean }> = [];
+  private readonly deliveryDecals: Array<{ key: string; block: RuleBlock; owner: number; until: number; whileId?: number; whileAttacking?: boolean }> = [];
   private decalSerial = 0;
   /** FloatUpdate props (boats): ride the water surface and rock gently. */
   private readonly floaters: Array<{ drawable: Drawable; yaw: number; enabled: boolean }> = [];
@@ -313,6 +315,7 @@ export class WorldView {
       }
       const drawable = new Drawable(this.ctx, this.drawModules(t), undefined);
       drawable.root.position.set(p.x, p.y, this.groundHeight(p.x, p.y));
+      drawable.root.userData['effectsVisible'] = !this.fog || this.fog.isExploredAt(p.x, p.y);
       drawable.root.rotation.z = p.angle;
       this.applyShadowMode(drawable, t, drawable.root);
       this.shadowDecals.place(drawable.root, p.x, p.y, p.angle, true);
@@ -366,6 +369,7 @@ export class WorldView {
       probe.center.copy(info.sphere.center);
       probe.radius = info.sphere.radius + PROP_CULL_SLACK;
       p.root.visible = info.explored && this.frustum.intersectsSphere(probe);
+      p.root.userData['effectsVisible'] = info.explored;
     }
   }
 
@@ -388,6 +392,7 @@ export class WorldView {
     this.applyShadowMode(drawable, looks, o.id);
     drawable.root.name = `obj${o.id}`;
     drawable.root.userData['id'] = o.id;
+    drawable.root.userData['effectsVisible'] = !o.containedIn && !o.hijacking && (!this.fog || this.fog.isVisible(o));
     drawable.root.userData['radius'] = this.game.radiusOf(o);
     drawable.root.position.set(o.x, o.y, o.z);
     drawable.root.rotation.z = o.angle;
@@ -395,7 +400,7 @@ export class WorldView {
     const view: ObjectView = {
       drawable,
       template: o.template,
-      prev: { x: o.x, y: o.y, z: o.z, angle: o.angle, turret: o.turretAngle },
+      prev: { x: o.x, y: o.y, z: o.z, angle: o.angle, turret: o.turretAngle, pitch: o.turretPitch },
       lastBuilt: o.built,
       building: 0,
       lastFire: new Map(),
@@ -407,6 +412,7 @@ export class WorldView {
       trackTexture: this.drawModules(o.template).find((m) => m.trackMarks)?.trackMarks,
     };
     this.views.set(o.id, view);
+    if (o.template.treeTopple || o.template.kindOf.has('SHRUBBERY')) this.trees.add(drawable, o.template, true);
     drawable.onModelChanged = () => {
       view.stencilHooked = false;
     };
@@ -452,8 +458,8 @@ export class WorldView {
           delay = ms === undefined ? this.defaultOcclusionDelay : Math.round((o.template.block.num('OcclusionDelay', 0) * 30) / 1000);
           this.occlusionDelays.set(o.template, delay);
         }
-        const now = Math.max(this.game.frame * 2, this.defaultOcclusionDelay + 1);
-        if (o.bornFrame * 2 + delay <= now) {
+        const now = Math.max(this.game.frame * ENGINE_FRAMES_PER_TICK, this.defaultOcclusionDelay + 1);
+        if (o.bornFrame * ENGINE_FRAMES_PER_TICK + delay <= now) {
           ref = occludeeRef(o.owner);
           this.occludedPass.mark(o.owner);
         }
@@ -484,6 +490,7 @@ export class WorldView {
     m.decompose(root.position, root.quaternion, root.scale);
     root.scale.set(1, 1, 1);
     root.visible = carrier.drawable.root.visible;
+    root.userData['effectsVisible'] = carrier.drawable.root.userData['effectsVisible'];
   }
 
   /** Drone welding sparks at RepairWeldingFXBone while its repair state is welding. */
@@ -562,6 +569,7 @@ export class WorldView {
         v.prev.z = o.z;
         v.prev.angle = o.angle;
         v.prev.turret = o.turretAngle;
+        v.prev.pitch = o.turretPitch;
       }
       if (v && o.built < 1) {
         // Remember whether a dozer is actively working (progress advanced this frame).
@@ -577,6 +585,8 @@ export class WorldView {
         const view = this.views.get(e.id);
         if (view) {
           this.stopViewFx(view);
+          if (e.treePose) this.trees.sync(view.drawable, e.treePose);
+          this.trees.remove(view.drawable);
           this.trackMarks.forget(e.id);
           this.views.delete(e.id);
           // KeepObjectDie rubble stays on the map even when nobody watched it die.
@@ -587,7 +597,7 @@ export class WorldView {
             // The remnant manages its own drawable from here: undo the view's off-screen culling.
             view.drawable.root.matrixWorldAutoUpdate = true;
             view.drawable.root.visible = true;
-            this.remnants.adoptDeath(view.drawable, e.template, e.owner, e.deathType, e.simOcl, e.slow, new THREE.Vector3(e.vx, e.vy, e.vz), e.topple);
+            this.remnants.adoptDeath(view.drawable, e.template, e.owner, e.deathType, e.simOcl, e.slow, new THREE.Vector3(e.vx, e.vy, e.vz), e.topple, view.flags);
           }
         }
         continue;
@@ -606,7 +616,7 @@ export class WorldView {
         continue;
       }
       if (e.t === 'fx') {
-        if (this.seen(e.x, e.y)) this.fx.playFxList(e.fx, { position: new THREE.Vector3(e.x, e.y, e.z), groundHeight: this.groundHeight });
+        this.fx.playFxList(e.fx, { owner: e.owner, position: new THREE.Vector3(e.x, e.y, e.z), groundHeight: this.groundHeight, soundOnly: !this.seen(e.x, e.y) });
         continue;
       }
       if (e.t === 'assist') {
@@ -629,7 +639,7 @@ export class WorldView {
       if (e.t === 'carBomb') {
         const view = this.views.get(e.id);
         if (view && e.fx && this.seen(view.drawable.root.position.x, view.drawable.root.position.y)) {
-          this.fx.playFxList(e.fx, { position: view.drawable.root.position.clone(), object: view.drawable.root, groundHeight: this.groundHeight });
+          this.fx.playFxList(e.fx, { owner: this.game.get(e.id)?.owner, position: view.drawable.root.position.clone(), object: view.drawable.root, groundHeight: this.groundHeight });
         }
         continue;
       }
@@ -677,16 +687,14 @@ export class WorldView {
         }
         this.onFire(e.id, e.weapon, e.slot, new THREE.Vector3(e.tx, e.ty, e.tz));
       } else if (e.t === 'impact') {
-        if (!this.seen(e.x, e.y)) {
-          continue;
-        }
+        const soundOnly = !this.seen(e.x, e.y);
         const at = new THREE.Vector3(e.x, e.y, e.z);
         if (e.atSource && e.weapon.fireFx) {
-          this.fx.playFxList(e.weapon.fireFx, { position: at, radius: e.weapon.radius, groundHeight: this.groundHeight });
+          this.fx.playFxList(e.weapon.fireFx, { position: at, radius: e.weapon.radius, groundHeight: this.groundHeight, soundOnly });
         }
         if (e.weapon.detonationFx) {
-          this.fx.playFxList(e.weapon.detonationFx, { position: at, radius: e.weapon.radius, groundHeight: this.groundHeight });
-        } else if (this.fx === NULL_FX && (e.weapon.radius > 0 || e.weapon.speed !== Infinity)) {
+          this.fx.playFxList(e.weapon.detonationFx, { position: at, radius: e.weapon.radius, groundHeight: this.groundHeight, soundOnly });
+        } else if (!soundOnly && this.fx === NULL_FX && (e.weapon.radius > 0 || e.weapon.speed !== Infinity)) {
           this.fallbackEffects.explosion(at, Math.max(8, e.weapon.radius * 1.5));
         }
       }
@@ -741,6 +749,7 @@ export class WorldView {
     }
     const drawable = new Drawable(this.ctx, this.drawModules(t), undefined);
     drawable.root.position.copy(from);
+    drawable.root.userData['effectsVisible'] = this.seen(from.x, from.y);
     drawable.setConditions(new Set(['MOVING']));
     this.scene.add(drawable.root);
     if (weapon.exhaust) {
@@ -765,6 +774,7 @@ export class WorldView {
       ahead.z += Math.sin(t2 * Math.PI) * p.arc;
       p.drawable.root.position.copy(pos);
       p.drawable.root.visible = this.seen(pos.x, pos.y);
+      p.drawable.root.userData['effectsVisible'] = p.drawable.root.visible;
       if (ahead.distanceToSquared(pos) > 1e-6) {
         const dir = ahead.sub(pos).normalize();
         p.drawable.root.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), dir);
@@ -787,6 +797,7 @@ export class WorldView {
       let v = this.projectileViews.get(p.id);
       if (!v) {
         const drawable = new Drawable(this.ctx, this.drawModules(p.template), undefined);
+        drawable.root.userData['effectsVisible'] = this.seen(p.px, p.py);
         drawable.setConditions(new Set(['MOVING']));
         const start = new THREE.Vector3(p.px, p.py, p.pz);
         drawable.root.position.copy(start);
@@ -823,6 +834,8 @@ export class WorldView {
       const root = v.drawable.root;
       root.position.copy(pos);
       root.visible = this.seen(pos.x, pos.y);
+      root.userData['effectsVisible'] = root.visible;
+      v.drawable.setConditions(new Set(p.jammed ? ['MOVING', 'JAMMED'] : ['MOVING']));
       dir.set(p.fx, p.fy, p.fz);
       if (dir.lengthSq() > 1e-6) root.quaternion.setFromUnitVectors(PROJECTILE_FORWARD, dir.normalize());
       v.drawable.update(dt, { speed: 0, yawRate: 0, turretAngle: 0, built: 1 });
@@ -844,6 +857,7 @@ export class WorldView {
       if (!d) continue;
       d.root.position.set(f.x, f.y, f.z);
       d.root.visible = this.seen(f.x, f.y);
+      d.root.userData['effectsVisible'] = d.root.visible;
       d.update(dt, { speed: 0, yawRate: 0, turretAngle: 0, built: 1 });
     }
     for (const [id, d] of this.flareViews) {
@@ -930,7 +944,7 @@ export class WorldView {
     const dir = to.clone().sub(from);
     const distance = Math.max(1, dir.length());
     dir.normalize();
-    const seconds = Math.max(0.5, frames / 15);
+    const seconds = Math.max(0.5, frames / SIM_HZ);
     const speed = distance / seconds;
     for (let i = 0; i < Math.max(1, count); i++) {
       const drawable = new Drawable(this.ctx, this.drawModules(t), this.teamColors.get(owner));
@@ -951,6 +965,7 @@ export class WorldView {
       f.age += dt;
       f.drawable.root.position.copy(f.from).addScaledVector(f.dir, f.speed * f.age);
       f.drawable.root.visible = this.seen(f.drawable.root.position.x, f.drawable.root.position.y);
+      f.drawable.root.userData['effectsVisible'] = f.drawable.root.visible;
       f.drawable.update(dt, { speed: f.speed, yawRate: 0, turretAngle: 0, built: 1 });
       if (f.age >= f.life) {
         f.drawable.dispose();
@@ -993,21 +1008,6 @@ export class WorldView {
     }
   }
 
-  private readonly pitchCache = new Map<string, number>();
-
-  /** AIUpdate Turret NaturalTurretPitch (e.g. the Patriot launcher rests at 45°). */
-  private naturalPitch(t: ThingTemplate): number {
-    let p = this.pitchCache.get(t.name);
-    if (p === undefined) {
-      const ai = t.block.nodes.find((n) => n.length === 3 && /^behavior$/i.test(n[0]) && /AIUpdate/i.test(n[1]));
-      const turret = ai && ai.length === 3 ? ai[2].find((n) => n.length === 3 && /^turret$/i.test(n[0])) : undefined;
-      const value = turret && turret.length === 3 ? turret[2].find((n) => n.length === 2 && /^NaturalTurretPitch$/i.test(n[0])) : undefined;
-      p = value ? (Number(value[1].trim().split(/\s+/)[0]) * Math.PI) / 180 : 0;
-      this.pitchCache.set(t.name, p);
-    }
-    return p;
-  }
-
   /** Model-condition flags for a sim object this frame. */
   private conditionsOf(o: GameObject, v: ObjectView): Set<string> {
     const flags = v.flags;
@@ -1026,7 +1026,7 @@ export class WorldView {
       flags.add('MOVING');
     }
     // HealContain is a plain OpenContain: no LOADED state.
-    if (o.template.container?.kind !== 'heal' && this.game.passengersOf(o).length) {
+    if (o.template.container?.kind !== 'heal' && !this.game.hidesGarrison(o, this.localPlayer) && this.game.passengersOf(o).length) {
       flags.add(o.template.container?.kind === 'garrison' ? 'GARRISONED' : 'LOADED');
     }
     const steer = this.views.get(o.id)?.steer?.flag;
@@ -1217,7 +1217,7 @@ export class WorldView {
   private updateHackFx(): void {
     for (const [id, handle] of this.hackFx) {
       const o = this.game.get(id);
-      if (!o || o.disabledUntil <= this.game.frame || !this.views.has(id)) {
+      if (!o || !this.game.isDisabled(o) || !this.views.has(id)) {
         handle.stop();
         this.hackFx.delete(id);
       }
@@ -1382,8 +1382,8 @@ export class WorldView {
     const last = v.lastVelocity ?? vel;
     const frame = this.game.frame;
     if (v.lastVelocityFrame !== frame) {
-      // Acceleration from the sim's velocity change over one 15 Hz step.
-      v.accel = [(vel[0] - last[0]) * 15, (vel[1] - last[1]) * 15];
+      // Acceleration from the sim's velocity change over one simulation step.
+      v.accel = [(vel[0] - last[0]) * SIM_HZ, (vel[1] - last[1]) * SIM_HZ];
       v.lastVelocity = vel;
       v.lastVelocityFrame = frame;
     }
@@ -1433,10 +1433,11 @@ export class WorldView {
     v.ground ??= new GroundAttitude();
     const wheels = /WHEELS|MOTORCYCLE/.test(loco.appearance);
     const turning = Math.abs(yawRate) > 0.1 ? Math.sign(yawRate) : 0;
-    v.ground.update(dt, loco, wheels, groundPitch, groundRoll, accel, angle, o.moving || speed > 1, speed, loco.speed, turning, reversing);
+    v.ground.update(dt, loco, wheels, groundPitch, groundRoll, accel, angle, o.moving || speed > 1, speed, loco.speed, turning, reversing, { ...o.template.geometry, clearance: root.position.z - this.groundHeight(x, y) });
     this.updateSteering(o, v, turning);
     // Engine: Rotate_Y(pitch), Rotate_X(-roll) on the chassis (a slope rising ahead gives negative pitch: nose up).
     root.rotation.set(-v.ground.totalRoll, v.ground.totalPitch, angle, 'ZYX');
+    if (wheels) root.position.z += v.ground.suspension.lift;
     v.wheelAngle = v.ground.wheelAngle;
   }
 
@@ -1463,16 +1464,7 @@ export class WorldView {
     }
     const texture = `${tmpl.get('Texture')?.trim() ?? 'EXGrid'}.tga`;
     const additive = /ADDITIVE/i.test(tmpl.get('Style') ?? '');
-    const pct = (k: string, dflt: number): number => {
-      const v = tmpl.get(k);
-      return v === undefined ? dflt : parseFloat(v) / 100;
-    };
-    const lo = pct('OpacityMin', 1);
-    const hi = pct('OpacityMax', 1);
-    const period = Math.max(0.001, tmpl.num('OpacityThrobTime', 1000) / 1000);
-    const throb = lo + (hi - lo) * (0.5 - 0.5 * Math.cos(((this.clock % period) / period) * Math.PI * 2));
-    const rgb = /R:\s*(\d+)\s+G:\s*(\d+)\s+B:\s*(\d+)/.exec(tmpl.get('Color') ?? '');
-    const color = rgb ? new THREE.Color(Number(rgb[1]) / 255, Number(rgb[2]) / 255, Number(rgb[3]) / 255) : undefined;
+    const { opacity: throb, color } = radiusDecalLook(tmpl, this.game.players[o.owner]?.color ?? 0xffffff, this.game.frame);
     const fade = d.native > 0 ? Math.max(0, 1 - s.range / d.native) : 1;
     const radius = s.range + (s.total - s.countdown) * 2;
     for (let i = 0; i < COUNT; i++) {
@@ -1509,17 +1501,8 @@ export class WorldView {
       if (!this.shadowDecals.has(key)) {
         this.shadowDecals.add(key, { type: 'SHADOW_ALPHA_DECAL', texture, sizeX: radius * 2, sizeY: radius * 2, offsetX: 0, offsetY: 0 }, radius * 2, true);
       }
-      const pct = (k: string, dflt: number): number => {
-        const v = b?.get(k);
-        return v === undefined ? dflt : parseFloat(v) / 100;
-      };
-      const lo = pct('OpacityMin', 1);
-      const hi = pct('OpacityMax', 1);
-      const period = Math.max(0.001, (b?.num('OpacityThrobTime', 1000) ?? 1000) / 1000);
-      const phase = (this.clock % period) / period;
-      const rgb = /R:\s*(\d+)\s+G:\s*(\d+)\s+B:\s*(\d+)/.exec(b?.get('Color') ?? '');
-      const color = rgb ? new THREE.Color(Number(rgb[1]) / 255, Number(rgb[2]) / 255, Number(rgb[3]) / 255) : undefined;
-      this.shadowDecals.setLook(key, lo + (hi - lo) * (0.5 - 0.5 * Math.cos(phase * Math.PI * 2)), color);
+      const { opacity, color } = radiusDecalLook(b, this.game.players[o.owner]?.color ?? 0xffffff, this.game.frame);
+      this.shadowDecals.setLook(key, opacity, color);
       this.shadowDecals.place(key, x, y, 0, true);
     }
   }
@@ -1586,7 +1569,7 @@ export class WorldView {
       this.shadowDecals.place(key, x, y, angle, true);
     };
     if (ghost) bib('bib:ghost', ghost.template, ghost.x, ghost.y, ghost.angle);
-    for (const b of blockers) bib(`bib:${b.id}`, b.template, b.x, b.y, b.angle);
+    for (const b of blockers) if (this.isShown(b.id)) bib(`bib:${b.id}`, b.template, b.x, b.y, b.angle);
   }
 
   /**
@@ -1600,7 +1583,7 @@ export class WorldView {
     const lo = m.num('TargetScaleMin', 1);
     const hi = m.num('TargetScaleMax', 1);
     const target = lo + (hi - lo) * (((o.id * 2654435761) >>> 0) / 4294967296);
-    const frames = Math.max(0, (this.game.frame - o.bornFrame - 1 + alpha) * 2);
+    const frames = Math.max(0, (this.game.frame - o.bornFrame - 1 + alpha) * ENGINE_FRAMES_PER_TICK);
     const scale = target + (start - target) * Math.pow(0.95, frames);
     v.drawable.root.scale.setScalar(scale);
   }
@@ -1677,6 +1660,7 @@ export class WorldView {
       // Off-screen objects skip the render/shadow traversal and their matrix updates.
       const onScreen = this.inView(x, y, z, o.template.geometry.major * 2 + VIEW_CULL_SLACK);
       root.visible = v.shown && onScreen;
+      root.userData['effectsVisible'] = v.shown;
       root.matrixWorldAutoUpdate = onScreen;
       this.updateOcclusionRole(o, v, root.visible);
       const speed = dt > 0 ? Math.hypot(x - root.position.x, y - root.position.y) / dt : 0;
@@ -1706,28 +1690,32 @@ export class WorldView {
       }
       v.drawable.setConditions(this.conditionsOf(o, v));
       // getShouldAnimate: hacked/EMP'd objects freeze (helipad aircraft keep their rotors turning).
-      v.drawable.setAnimationsPaused(o.disabledUntil > this.game.frame && !o.template.kindOf.has('PRODUCED_AT_HELIPAD'));
+      v.drawable.setAnimationsPaused(this.game.isDisabled(o, false) && !o.template.kindOf.has('PRODUCED_AT_HELIPAD'), this.game.isDisabled(o) && !this.game.isDisabled(o, false));
       // TINT_STATUS_DISABLED: DARK_GRAY_DISABLED_COLOR while disabled (EMP, hacked, unmanned).
-      v.drawable.setTint(o.disabledUntil > this.game.frame ? DISABLED_TINT : null);
+      v.drawable.setTint(this.game.isDisabled(o) ? DISABLED_TINT : null);
       if (o.template.supplyBoxes > 0) {
         v.drawable.setSupplyStatus(o.boxes / o.template.supplyBoxes);
       }
       // Own stealthed units pulse between the INI's FriendlyOpacityMin/Max.
-      v.drawable.setOpacity(o.stealthed && o.owner === this.localPlayer ? 0.35 + 0.15 * Math.sin(this.clock * 4) : 1);
-      if (o.moving && v.trackTexture) {
+      const stealth = this.game.stealthRules(o);
+      const friendlyStealth = o.stealthed && this.game.allied(o.owner, this.localPlayer) && stealth;
+      v.drawable.setOpacity(friendlyStealth ? stealth.opacityMin + (stealth.opacityMax - stealth.opacityMin) * (0.5 + 0.5 * Math.sin(this.clock * Math.PI * 2 * SIM_HZ / stealth.pulseFrames)) : 1);
+      if (v.shown && o.moving && v.trackTexture) {
         this.trackMarks.track(o.id, v.trackTexture, x, y, angle, o.template.geometry.minor * 1.7);
       }
       const accelerating = speed > (v.lastSpeed ?? 0) + 0.5;
       v.lastSpeed = speed;
       const primary = this.game.weaponsOf(o).primary;
       const clips = primary && primary.clipSize > 0 ? { PRIMARY: { remaining: Math.max(0, o.clip), max: primary.clipSize } } : undefined;
-      v.drawable.update(dt, { clips, speed: Math.min(speed, 200), maxSpeed: this.game.locomotorOf(o)?.speed, accelerating, airborne: z > this.groundHeight(x, y) + 3, wheelAngle: v.wheelAngle, yawRate, turretAngle: lerpAngle(v.prev.turret, o.turretAngle, alpha), turretPitch: this.naturalPitch(o.template), built: o.sell ? Math.max(0, o.sell.percent / 100) : o.built });
+      v.drawable.update(dt, { animationDuration: o.siloAnimationFrames > 0 ? Math.ceil(o.siloAnimationFrames * 1000 / 30) / 1000 : undefined, clips, speed: Math.min(speed, 200) * (o.groundReverse ? -1 : 1), maxSpeed: this.game.locomotorOf(o)?.speed, accelerating, airborne: z > this.groundHeight(x, y) + 3, wheelAngle: v.wheelAngle, wheelOffsets: v.ground?.suspension.offsets, yawRate, turretAngle: lerpAngle(v.prev.turret, o.turretAngle, alpha), turretPitch: lerpAngle(v.prev.pitch, o.turretPitch, alpha), built: o.sell ? Math.max(0, o.sell.percent / 100) : o.built });
       this.updateDamageFx(o, v);
+      if (o.treeTopple) this.trees.sync(v.drawable, o.treeTopple);
     }
     this.hangParachutes();
     for (const [id, v] of this.views) {
       if (!alive.has(id)) {
         this.stopViewFx(v);
+        this.trees.remove(v.drawable);
         v.drawable.dispose();
         this.views.delete(id);
       }
@@ -1805,7 +1793,7 @@ export class WorldView {
     const additive = /ADDITIVE/i.test(e.decal.get('Style') ?? '');
     this.shadowDecals.add(key, { type: 'SHADOW_ALPHA_DECAL', texture: `${texture}.tga`, sizeX: e.radius * 2, sizeY: e.radius * 2, offsetX: 0, offsetY: 0 }, e.radius * 2, additive ? 'additive' : true);
     this.shadowDecals.place(key, e.x, e.y, 0, true);
-    this.deliveryDecals.push({ key, block: e.decal, until: e.frames > 0 ? this.game.frame + e.frames : Infinity, whileId: e.whileId, whileAttacking: e.whileAttacking });
+    this.deliveryDecals.push({ key, block: e.decal, owner: e.owner, until: e.frames > 0 ? this.game.frame + e.frames : Infinity, whileId: e.whileId, whileAttacking: e.whileAttacking });
   }
 
   /** RadiusDecal::update: the opacity throbs between OpacityMin and OpacityMax, tinted by Color. */
@@ -1822,17 +1810,8 @@ export class WorldView {
         this.deliveryDecals.splice(i, 1);
         continue;
       }
-      const pct = (k: string, dflt: number): number => {
-        const v = d.block.get(k);
-        return v === undefined ? dflt : parseFloat(v) / 100;
-      };
-      const lo = pct('OpacityMin', 1);
-      const hi = pct('OpacityMax', 1);
-      const period = Math.max(0.001, d.block.num('OpacityThrobTime', 1000) / 1000);
-      const phase = (this.clock % period) / period;
-      const rgb = /R:\s*(\d+)\s+G:\s*(\d+)\s+B:\s*(\d+)/.exec(d.block.get('Color') ?? '');
-      const color = rgb ? new THREE.Color(Number(rgb[1]) / 255, Number(rgb[2]) / 255, Number(rgb[3]) / 255) : undefined;
-      this.shadowDecals.setLook(d.key, lo + (hi - lo) * (0.5 - 0.5 * Math.cos(phase * Math.PI * 2)), color);
+      const { opacity, color } = radiusDecalLook(d.block, this.game.players[d.owner]?.color ?? 0xffffff, this.game.frame);
+      this.shadowDecals.setLook(d.key, opacity, color);
     }
   }
 

@@ -3,6 +3,7 @@
  * Everything runs in logic frames (30 Hz); rates, damping, lifetimes and keyframes are per frame,
  * exactly like the original. The renderer interpolates between the last two simulated frames.
  */
+import { effectVisibilityOwner } from './visibility.ts';
 import * as THREE from 'three';
 import type { Rules } from '@gw/sim/rules.ts';
 import {
@@ -351,6 +352,7 @@ export class ParticleSystem {
   master: ParticleSystem | null = null;
   controlParticle: Particle | null = null;
   attachObject: THREE.Object3D | null = null;
+  visibilityOwner: THREE.Object3D | null = null;
   private wasParented = false;
   /** Set once the manager dropped the system. */
   removed = false;
@@ -387,6 +389,7 @@ export class ParticleSystem {
     this.master = null;
     this.controlParticle = null;
     this.attachObject = null;
+    this.visibilityOwner = null;
     this.wasParented = false;
     this.removed = false;
     this.groundHeight = null;
@@ -421,6 +424,8 @@ export class ParticleSystem {
 
   attachTo(obj: THREE.Object3D): void {
     this.attachObject = obj;
+    this.visibilityOwner = effectVisibilityOwner(obj);
+    for (let slave = this.slave; slave; slave = slave.slave) slave.visibilityOwner = this.visibilityOwner;
   }
 
   setEmissionRadius(radius: number): void {
@@ -545,6 +550,7 @@ export class ParticleSystem {
           const sys = mgr.createSystem(attachedTemplate, true);
           sys.groundHeight = this.groundHeight;
           sys.controlParticle = p;
+          sys.visibilityOwner = this.visibilityOwner;
           p.controlled = sys;
         }
       }

@@ -20,8 +20,14 @@ export interface Vec3 {
   z: number;
 }
 
+/** Positions passed here are already in world space, including microphone elevation. */
+export function audioDistance(source: Vec3, listener: Vec3): number {
+  return Math.hypot(source.x - listener.x, source.y - listener.y, source.z - listener.z);
+}
+
 export interface Listener extends Vec3 {
   yaw: number;
+  zoomVolume?: number;
 }
 
 /** What a sound needs from the audio system. */
@@ -356,7 +362,7 @@ export class PlayingSound implements AudioHandle {
     if (!this.positional || !this.position) {
       return volume * s.soundVolume * (s.relative2DVolume < 0 ? 1 + s.relative2DVolume : 1);
     }
-    volume *= s.sound3DVolume * (s.relative2DVolume > 0 ? 1 - s.relative2DVolume : 1);
+    volume *= (this.host.listener.zoomVolume ?? 1) * s.sound3DVolume * (s.relative2DVolume > 0 ? 1 - s.relative2DVolume : 1);
     const global = (info.type & ST.GLOBAL) !== 0;
     const min = Math.max(1, global ? s.globalMinRange : info.minRange);
     const max = global ? s.globalMaxRange : info.maxRange;
@@ -370,7 +376,7 @@ export class PlayingSound implements AudioHandle {
   private distance(): number {
     const l = this.host.listener;
     const p = this.position!;
-    return Math.hypot(p.x - l.x, p.y - l.y, p.z - (l.z + this.host.settings.microphoneHeight));
+    return audioDistance(p, l);
   }
 
   /** Stereo pan from the position relative to the camera's right vector (forward = (cos yaw, sin yaw)). */

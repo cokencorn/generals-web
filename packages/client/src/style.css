@@ -170,3 +170,22 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font: 
 .cmd.owned { border-color: var(--good); box-shadow: 0 0 6px rgba(88,208,90,0.6); filter: none; }
 
 .perf { position: fixed; right: 10px; top: 44px; z-index: 3; font: 11px/1.2 ui-monospace, Menlo, monospace; color: #cfc6ad; background: rgba(0,0,0,0.55); padding: 3px 7px; border-radius: 3px; pointer-events: none; }
+
+.game-chat-log { position: fixed; left: 16px; top: 70px; max-width: min(600px, 90vw); z-index: 25; color: #fff; font: 14px Arial, sans-serif; text-shadow: 1px 1px 2px #000; pointer-events: none; }
+.game-chat-log > div { background: #0008; padding: 3px 6px; overflow-wrap: anywhere; }
+.game-chat-form { position: fixed; left: 16px; top: 38px; width: min(600px, 90vw); z-index: 26; display: flex; gap: 8px; padding: 6px; background: #101510ed; color: white; font: 14px Arial, sans-serif; }
+.game-chat-form[hidden] { display: none; }
+.game-chat-form input { min-width: 0; flex: 1; background: #0008; color: white; border: 1px solid #727d6d; }
+
+.superweapon-timers {
+  position: fixed;
+  z-index: 8;
+  pointer-events: none;
+  text-align: right;
+  text-shadow: 1px 1px #000;
+  line-height: 1.25;
+  max-height: 80vh;
+  overflow: hidden;
+}
+.superweapon-timers .ready { font-weight: bold; animation: superweapon-ready var(--timer-flash) steps(1) infinite; }
+@keyframes superweapon-ready { 50% { color: white; } }

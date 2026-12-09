@@ -18,10 +18,12 @@
     "build": "npm run client:basis && vite build --config packages/client/vite.config.ts",
     "start": "node packages/server/src/server.ts",
     "typecheck": "tsc --noEmit -p .",
+    "test": "node --test packages/sim/src/*.test.ts packages/protocol/src/*.test.ts packages/client/src/*.test.ts packages/server/src/*.test.ts tools/asset-pipeline/src/*.test.ts",
     "assets:audio": "node tools/asset-pipeline/src/build-audio.ts",
     "assets:textures": "node tools/asset-pipeline/src/build-textures.ts",
     "client:basis": "node tools/deploy/copy-basis.ts",
-    "publish:cdn": "node tools/deploy/publish.ts"
+    "publish:cdn": "node tools/deploy/publish.ts",
+    "verify:original": "node tools/verification/original-rules.ts"
   },
   "devDependencies": {
     "@aws-sdk/client-s3": "^3.1141.0",

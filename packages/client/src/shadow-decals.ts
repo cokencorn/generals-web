@@ -35,6 +35,7 @@ export function shadowInfo(t: ThingTemplate): ShadowInfo {
 interface Decal {
   mesh: THREE.Mesh;
   info: ShadowInfo;
+  sourceMaterial: THREE.MeshBasicMaterial;
 }
 
 /**
@@ -75,16 +76,29 @@ export class ShadowDecals {
             blendEquation: THREE.AddEquation,
             blendSrc: THREE.DstColorFactor,
             blendDst: THREE.ZeroFactor,
+            // Original D3D shadow multiplication changes RGB only. Preserve the canvas
+            // alpha so transparent texture edges cannot expose a rectangular backdrop.
+            blendSrcAlpha: THREE.ZeroFactor,
+            blendDstAlpha: THREE.OneFactor,
             polygonOffset: true,
             polygonOffsetFactor: -2,
             polygonOffsetUnits: -2,
           });
       const mat = m;
+      mat.visible = false;
       void this.loadTexture(name).then(
         (t) => {
           t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
           mat.map = t;
+          mat.visible = true;
           mat.needsUpdate = true;
+          for (const decal of this.decals.values()) {
+            if (decal.sourceMaterial !== mat || decal.mesh.material === mat) continue;
+            const instance = decal.mesh.material as THREE.MeshBasicMaterial;
+            instance.map = t;
+            instance.visible = true;
+            instance.needsUpdate = true;
+          }
         },
         () => undefined,
       );
@@ -94,20 +108,21 @@ export class ShadowDecals {
   }
 
   /** Adds a decal shadow for a key (object id or prop). `footprint` is used when no size is set. */
-  add(key: number | string | THREE.Object3D, info: ShadowInfo, footprint: number, alpha: boolean | 'additive' = false): void {
+  add(key: number | string | THREE.Object3D, info: ShadowInfo, footprint: number, alpha: boolean | 'additive' = info.type === 'SHADOW_ADDITIVE_DECAL' ? 'additive' : info.type === 'SHADOW_ALPHA_DECAL'): void {
     if (this.decals.has(key)) return;
     const mesh = new THREE.Mesh(this.plane, this.material(info.texture, alpha));
     mesh.scale.set(info.sizeX || footprint, info.sizeY || info.sizeX || footprint, 1);
     mesh.renderOrder = 1;
     mesh.frustumCulled = true;
     this.scene.add(mesh);
-    this.decals.set(key, { mesh, info });
+    this.decals.set(key, { mesh, info, sourceMaterial: mesh.material });
   }
 
   remove(key: number | string | THREE.Object3D): void {
     const d = this.decals.get(key);
     if (!d) return;
     this.scene.remove(d.mesh);
+    if (d.mesh.material !== d.sourceMaterial) (d.mesh.material as THREE.MeshBasicMaterial).dispose();
     this.decals.delete(key);
   }
 
@@ -117,12 +132,12 @@ export class ShadowDecals {
   }
 
   /**
-   * Opacity and tint of a decal's material (RadiusDecal throb / Color). Materials are shared per
-   * texture, so every decal using that texture follows; only radius decals use their textures.
+   * RadiusDecal opacity and tint belong to each instance, even when textures are shared.
    */
   setLook(key: number | string | THREE.Object3D, opacity: number, color?: THREE.ColorRepresentation): void {
     const d = this.decals.get(key);
     if (!d) return;
+    if (d.mesh.material === d.sourceMaterial) d.mesh.material = d.sourceMaterial.clone();
     const mat = d.mesh.material as THREE.MeshBasicMaterial;
     mat.opacity = opacity;
     if (color !== undefined) mat.color.set(color);

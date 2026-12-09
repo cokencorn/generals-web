@@ -15,7 +15,7 @@ export const MissileState = { Launch: 0, AttackNoTurn: 1, Attack: 2, Kill: 3 } a
 export type MissileState = (typeof MissileState)[keyof typeof MissileState];
 
 /**
- * A projectile object in flight, stepped at the engine's 30 Hz (two steps per sim frame).
+ * A projectile object in flight, stepped at the engine's 30 Hz.
  * Positions are world units; velocities are per engine frame.
  */
 export interface Projectile {
@@ -33,6 +33,8 @@ export interface Projectile {
   hit: number;
   /** Body health: point-defense lasers shoot projectiles down. */
   health: number;
+  subdualDamage?: number;
+  jammed?: boolean;
   /** Countermeasures: age (engine frames) at which it diverts to a flare; decoyed missiles do no damage. */
   decoyAt: number;
   noDamage: boolean;

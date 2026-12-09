@@ -147,6 +147,8 @@ export interface W3DVisibilityChannel {
 }
 
 export interface W3DAnimation {
+  /** Raw animations use the engine nearest-integer-frame path; compressed animations interpolate. */
+  raw?: boolean;
   name: string;
   hierarchyName: string;
   numFrames: number;

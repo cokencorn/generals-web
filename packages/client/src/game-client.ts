@@ -1,3 +1,6 @@
+import { SuperweaponTimers } from './superweapon-timers.ts';
+import { SIM_HZ } from '@gw/sim/templates.ts';
+import { RadiusCursor } from './radius-cursor.ts';
 import * as THREE from 'three';
 import type { PlayerSetup } from '@gw/protocol/index.ts';
 import { decodeMap, terrainHeight, type MapJson } from '@gw/sim/map.ts';
@@ -5,6 +8,7 @@ import { Rules, type RulesJson } from '@gw/sim/rules.ts';
 import { TemplateStore, type ThingTemplate } from '@gw/sim/templates.ts';
 import { fetchBytes, fetchGameFile, fetchJson, initAssets } from './data.ts';
 import { Hud } from './hud.ts';
+import { Chat } from './chat.ts';
 import { InputController } from './input.ts';
 import { Minimap } from './minimap.ts';
 import { buildBridges } from './bridges.ts';
@@ -71,6 +75,8 @@ export async function runGame(
   early: EarlyMessages = { messages: [], recording: false },
   onFinished: () => void = () => {},
 ): Promise<void> {
+  const communication = early.messages.filter((m) => m.t === 'chat' || m.t === 'beacon');
+  const stopBufferingCommunication = net.on((m) => { if (m.t === 'chat' || m.t === 'beacon') communication.push(m); });
   void initAssets();
   const rejoining = () => early.messages.some((m) => m.t === 'history');
   progress('Loading rules and map…');
@@ -100,7 +106,7 @@ export async function runGame(
   renderer.shadowMap.enabled = true;
   // The perf readout counts the scene and the occluded-colour pass together.
   renderer.info.autoReset = false;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0b0a08);
 
@@ -114,6 +120,7 @@ export async function runGame(
   // Map bridges (W3DBridgeBuffer), built from their models once they load.
   void buildBridges(map, assets).then((bridges) => scene.add(bridges), () => undefined);
   const world = new WorldView(scene, game, assets);
+  const radiusCursor = new RadiusCursor(scene, game.templates.rules, (name) => assets.loadTexture(name), (x, y) => terrainHeight(game.map, x, y));
   const fx = new FxSystem(scene, templates.rules, (name) => assets.loadTexture(name));
   fx.groundHeight = (x, y) => terrainHeight(map, x, y);
   world.setFx(fx);
@@ -165,10 +172,28 @@ export async function runGame(
   const minimap = new Minimap(game, start.you);
   minimap.fog = fog;
   minimap.onNavigate = (x, y) => rts.lookAt(x, y);
+  minimap.onOrder = (x, y, waypoint) => input.radarOrder(x, y, waypoint);
+  minimap.hasArmedOrder = () => input.beaconArmed || input.attackMoveArmed || !!input.guardTargeting;
+  const superweaponTimers = new SuperweaponTimers(game, ui);
   const hud = new Hud(game, start.you, ui, input, minimap, (cmd) => session.issue(cmd));
+  minimap.beacons = input.beacons;
+  input.onBeacon = (x, y, remove) => net.send({ t: 'beacon', x, y, remove });
+  const receiveBeacon = (message: NetMessage): void => {
+    if (message.t !== 'beacon') return;
+    if (message.remove) input.beacons.delete(message.slot);
+    else if (message.x <= map.playableWidth && message.y <= map.playableHeight) {
+      input.beacons.set(message.slot, { x: message.x, y: message.y });
+      hud.notice(`${game.players[message.slot]?.name ?? 'Ally'} placed a beacon`);
+    }
+  };
+  net.on(receiveBeacon);
+  const chat = new Chat(net);
+  stopBufferingCommunication();
+  for (const m of communication) { if (m.t === 'chat') chat.receive(m); else receiveBeacon(m); }
+  hud.onChat = () => chat.open();
   const audio = new AudioSystem(templates.rules, fetchGameFile);
   const sounds = new SoundDirector(audio, game, start.you, (x, y) => fog.isVisibleAt(x, y));
-  fx.onSound = (name, position) => sounds.fxSound(name, position);
+  fx.onSound = (name, position, owner) => sounds.fxSound(name, position, owner);
   let lastSelection = '';
   input.onCommand = (cmd) => {
     session.issue(cmd);
@@ -293,6 +318,9 @@ export async function runGame(
     world.followShadows(rts.target);
     fog.update(dt);
     world.update(session.alpha, dt);
+    const targeting = input.powerTargeting ?? input.guardTargeting;
+    const radiusType = input.powerTargeting?.radiusCursorType ?? (input.guardTargeting ? 'GUARD_AREA' : undefined);
+    radiusCursor.update(radiusType, targeting?.radius ?? 0, input.overView ? input.cursorGround : undefined, game.frame / SIM_HZ);
     water.update(dt);
     terrain.update(dt);
     fx.update(dt, rts.camera);
@@ -309,6 +337,7 @@ export async function runGame(
     if (minimap.element.style.visibility !== radarVisibility) minimap.element.style.visibility = radarVisibility;
     if (radar) minimap.draw(viewFootprint(), (id) => world.isShown(id));
     hud.update();
+    superweaponTimers.update();
     perfFrames++;
     perfTime += dt;
     worstFrame = Math.max(worstFrame, dt);
@@ -331,7 +360,7 @@ export async function runGame(
       lastSelection = selectionKey;
       if (selectionKey) sounds.selected(input.selected());
     }
-    sounds.update(dt, { x: rts.target.x, y: rts.target.y, z: rts.target.z, yaw: rts.heading });
+    sounds.update(dt, { x: rts.target.x, y: rts.target.y, z: rts.target.z, yaw: rts.heading }, rts.camera.position);
     if (!over && game.winner !== undefined) {
       over = true;
       onFinished();

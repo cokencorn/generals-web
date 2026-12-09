@@ -16,7 +16,7 @@ const evaSelect = $<HTMLSelectElement>('eva');
 const rules = new Rules(await fetchJson<RulesJson>('/build/mvp-rules.json'));
 const audio = new AudioSystem(rules, fetchGameFile);
 (window as unknown as { audio: AudioSystem }).audio = audio;
-audio.setListener(0, 0, 0, Math.PI / 2);
+audio.setListener(0, 0, 50, Math.PI / 2);
 
 await audio.ready;
 const defs = audio.definitions;

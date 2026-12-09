@@ -55,6 +55,10 @@ function onMessage(client: Client, msg: ClientMessage): void {
       if (!attached) send(client, { t: 'norejoin' });
       break;
     }
+    case 'chat':
+    case 'beacon':
+      room?.communicate(client, msg);
+      break;
     case 'loaded':
       room?.loaded(client);
       break;

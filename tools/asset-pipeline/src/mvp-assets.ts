@@ -92,7 +92,7 @@ export function collectMvpAssets(rulesPath = join(BUILD, 'mvp-rules.json')): Mvp
             continue;
           }
           const lower = token.toLowerCase();
-          if (/\.(tga|dds)$/.test(lower)) {
+          if (/\.(tga|dds)$/.test(lower) || (type === 'InGameUI' && texIndex.has(lower))) {
             textureNames.add(textureBase(lower));
             spriteTextures.add(textureBase(lower));
             continue;

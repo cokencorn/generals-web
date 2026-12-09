@@ -1,8 +1,9 @@
 import * as THREE from 'three';
+import { isCameraPanKey, isTextEntry } from './keyboard.ts';
 
 /**
- * RTS camera: looks down at a ground target from a fixed pitch. Arrow keys or screen edge
- * to pan (letters are unit hotkeys, as in the original), wheel to zoom, middle-drag or
+ * RTS camera: looks down at a ground target from a fixed pitch. WASD, arrow keys or screen edge
+ * to pan, wheel to zoom, middle-drag or
  * Alt+left-drag to rotate. Z is up.
  */
 /** Camera distance that corresponds to the original TacticalView zoom of 1. */
@@ -35,18 +36,20 @@ export class RtsCamera {
     this.camera = new THREE.PerspectiveCamera(40, 1, 10, 8000);
     this.camera.up.set(0, 0, 1);
     window.addEventListener('keydown', (e) => {
-      if (!(e.target instanceof HTMLInputElement)) {
+      if (!isTextEntry(e.target) && isCameraPanKey(e)) {
+        e.preventDefault();
         this.keys.add(e.key.toLowerCase());
       }
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.key.toLowerCase()));
     window.addEventListener('blur', () => this.keys.clear());
+    window.addEventListener('focusin', (e) => { if (isTextEntry(e.target)) this.keys.clear(); });
     element.addEventListener('wheel', (e) => {
       e.preventDefault();
       this.distance = THREE.MathUtils.clamp(this.distance * Math.exp(e.deltaY * 0.001), 150, 1400);
     }, { passive: false });
     element.addEventListener('mousedown', (e) => {
-      if (e.button === 1 || (e.button === 0 && e.altKey)) {
+      if (e.button === 1) {
         this.rotating = true;
         e.preventDefault();
       }
@@ -93,10 +96,10 @@ export class RtsCamera {
     const speed = this.distance * 1.4 * dt;
     let dx = 0;
     let dy = 0;
-    if (this.keys.has('arrowup')) dy += 1;
-    if (this.keys.has('arrowdown')) dy -= 1;
-    if (this.keys.has('arrowleft')) dx -= 1;
-    if (this.keys.has('arrowright')) dx += 1;
+    if ((this.keys.has('arrowup') || this.keys.has('w'))) dy += 1;
+    if ((this.keys.has('arrowdown') || this.keys.has('s'))) dy -= 1;
+    if ((this.keys.has('arrowleft') || this.keys.has('a'))) dx -= 1;
+    if ((this.keys.has('arrowright') || this.keys.has('d'))) dx += 1;
     this.edgeScroll = undefined;
     if (this.mouse.inside && document.pointerLockElement === null) {
       const edge = 8;

@@ -10,6 +10,7 @@ export interface SlowChoice {
   destruction: number;
   picks: Record<string, { fx: number; ocl: number }>;
 }
+import type { FxContextLike } from './fx-api.ts';
 import { Drawable, type DrawContext } from './drawable.ts';
 import { parseDrawModules, simpleDrawModule, type DrawModuleData } from './draw-module.ts';
 
@@ -215,10 +216,11 @@ export class Remnants {
     slow?: SlowChoice,
     velocity?: THREE.Vector3,
     topple?: { dirX: number; dirY: number; delay: number },
+    retainedFlags?: ReadonlySet<string>,
   ): void {
     const b = t.block;
     const position = drawable.root.position.clone();
-    const ctx = { position, object: drawable.root, radius: t.geometry.major, groundHeight: this.groundHeight };
+    const ctx = { position, owner, object: drawable.root, radius: t.geometry.major, groundHeight: this.groundHeight };
     for (const m of b.modules('FXListDie')) {
       if (deathTypeMatches(m.get('DeathTypes'), deathType)) {
         this.ctx.fx.playFxList(m.get('DeathFX'), ctx);
@@ -280,7 +282,7 @@ export class Remnants {
       }
     }
     // BODY_RUBBLE: a dead body's damage state (reactToBodyDamageStateChange → RUBBLE).
-    const flags = new Set(['DYING', 'RUBBLE']);
+    const flags = new Set(['DYING', 'RUBBLE', ...[...(retainedFlags ?? [])].filter((f) => ['SMOLDERING', 'BURNED', 'TOPPLED'].includes(f))]);
     // CrushDie: a total crush (the sim only does those) flattens both ends.
     if (b.modules('CrushDie').some((m) => deathTypeMatches(m.get('DeathTypes'), deathType))) {
       flags.add('FRONTCRUSHED');
@@ -341,7 +343,7 @@ export class Remnants {
     const root = drawable.root;
     drawable.setConditions(new Set(['RUBBLE']));
     root.matrixAutoUpdate = true;
-    this.ctx.fx.playFxList(m.get('ToppleStartFX')?.trim(), { position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight });
+    this.ctx.fx.playFxList(m.get('ToppleStartFX')?.trim(), { owner, position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight });
     const ms = (k: string): number => Math.ceil((m.num(k, 0) * 30) / 1000);
     this.list.push({
       drawable,
@@ -379,7 +381,7 @@ export class Remnants {
     const m = tp.block;
     const t = r.template!;
     const root = r.drawable.root;
-    const ctx = (): { position: THREE.Vector3; object: THREE.Object3D; radius: number; groundHeight: (x: number, y: number) => number } => ({ position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight });
+    const ctx = (): FxContextLike => ({ owner: r.owner, position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight });
     const ms = (k: string): number => Math.ceil((m.num(k, 0) * 30) / 1000);
     const angleFx = m.all('AngleFX').map((v) => {
       const [deg, fx] = v.trim().split(/\s+/);
@@ -502,7 +504,7 @@ export class Remnants {
 
   private startJetCrash(drawable: Drawable, t: ThingTemplate, owner: number, m: RuleBlock, airborne: boolean, velocity: THREE.Vector3): void {
     const root = drawable.root;
-    const ctx = { position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight };
+    const ctx = { owner, position: root.position.clone(), object: root, radius: t.geometry.major, groundHeight: this.groundHeight };
     if (!airborne) {
       // onDie on the ground: FXOnGroundDeath + OCLOnGroundDeath, gone at once.
       this.ctx.fx.playFxList(m.get('FXOnGroundDeath')?.trim(), ctx);
@@ -556,7 +558,7 @@ export class Remnants {
       const v = m.get('RollRateDelta');
       return v === undefined ? 1 : parseFloat(v) / (v.includes('%') ? 100 : 1);
     })();
-    const ctx = (): { position: THREE.Vector3; object: THREE.Object3D; radius: number; groundHeight: (x: number, y: number) => number } => ({
+    const ctx = (): FxContextLike => ({ owner: r.owner,
       position: root.position.clone(),
       object: root,
       radius: r.template?.geometry.major ?? 10,
@@ -648,7 +650,7 @@ export class Remnants {
     const root = r.drawable.root;
     const deg = Math.PI / 180;
     const ground = this.groundHeight(root.position.x, root.position.y);
-    const ctx = { position: root.position.clone(), object: root, radius: r.template?.geometry.major ?? 10, groundHeight: this.groundHeight };
+    const ctx = { owner: r.owner, position: root.position.clone(), object: root, radius: r.template?.geometry.major ?? 10, groundHeight: this.groundHeight };
     if (h.groundAt < 0) {
       // Speeds are per 30 Hz frame in the engine; damping applies per frame.
       h.orbitAngle += m.num('SpiralOrbitTurnRate', 140) * deg * dt;
@@ -922,7 +924,7 @@ export class Remnants {
     const pick = death.picks?.[phase];
     const fxIndex = pick ? pick.fx : Math.floor(Math.random() * fx.length);
     const oclIndex = pick ? pick.ocl : Math.floor(Math.random() * ocl.length);
-    if (fx[fxIndex]) this.ctx.fx.playFxList(fx[fxIndex]!.name, ctx);
+    if (fx[fxIndex]) this.ctx.fx.playFxList(fx[fxIndex]!.name, { ...ctx, owner });
     if (ocl[oclIndex]) this.runOcl(ocl[oclIndex]!.name, at, owner);
   }
 }

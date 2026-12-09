@@ -1,3 +1,5 @@
+import { SIM_HZ } from '@gw/sim/templates.ts';
+import { isCameraPanKey, isTextEntry } from './keyboard.ts';
 import type { Command } from '@gw/protocol/index.ts';
 import type { Game, GameObject } from '@gw/sim/game.ts';
 import type { CommandButtonInfo, ThingTemplate } from '@gw/sim/templates.ts';
@@ -216,7 +218,7 @@ export class Hud {
       const w = r[2] - r[0];
       const h = r[3] - r[1];
       const img = (state: string): string => this.ui.barImage(v[`${skin}Button${state}`], w, h);
-      const enabled = cls === 'cb-general' || cls === 'cb-minmax' || cls === 'cb-worker';
+      const enabled = cls === 'cb-general' || cls === 'cb-minmax' || cls === 'cb-worker' || cls === 'cb-chat' || cls === 'cb-beacon' || cls === 'cb-options';
       const normal = enabled ? img('Enable') : img('Disabled') || img('Enable');
       el.setAttribute('style', place(r) + normal);
       el.classList.toggle('off', !enabled);
@@ -229,6 +231,8 @@ export class Hud {
     const general = this.bar.querySelector<HTMLElement>('.cb-general');
     const minmax = this.bar.querySelector<HTMLElement>('.cb-minmax');
     const worker = this.bar.querySelector<HTMLElement>('.cb-worker');
+    this.bar.querySelector<HTMLElement>('.cb-chat')?.addEventListener('click', () => this.onChat());
+    this.bar.querySelector<HTMLElement>('.cb-beacon')?.addEventListener('click', () => this.input.armBeacon());
     general?.addEventListener('click', () => this.generalPanel.classList.toggle('visible'));
     this.bar.querySelector<HTMLElement>('.cb-options')?.addEventListener('click', () => this.onOptions());
     minmax?.addEventListener('click', () => {
@@ -352,9 +356,10 @@ export class Hud {
 
   /** Options button (QuitMenu): set by the game client. */
   onOptions: () => void = () => {};
+  onChat: () => void = () => {};
 
   private onKey(e: KeyboardEvent): void {
-    if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) {
+    if (isTextEntry(e.target) || isCameraPanKey(e) || e.ctrlKey || e.metaKey || e.altKey) {
       return;
     }
     const key = e.key.toLowerCase();
@@ -424,7 +429,7 @@ export class Hud {
         affordable: player.money >= this.game.costToBuild(t, this.you),
         description: this.ui.raw(b.description),
         details: [
-          `Build time: ${(t.buildFrames / 15).toFixed(0)}s`,
+          `Build time: ${(t.buildFrames / SIM_HZ).toFixed(0)}s`,
           ...(t.energy > 0 ? [`Power: +${t.energy}`] : t.energy < 0 ? [`Power: ${t.energy}`] : []),
           ...missing,
         ],
@@ -460,7 +465,7 @@ export class Hud {
         enabled: !done && !busy && lead.built >= 1,
         affordable: player.money >= up.buildCost,
         description: this.ui.raw(b.description),
-        details: [done ? 'Researched' : busy ? 'Researching…' : `Research time: ${(up.buildFrames / 15).toFixed(0)}s`],
+        details: [done ? 'Researched' : busy ? 'Researching…' : `Research time: ${(up.buildFrames / SIM_HZ).toFixed(0)}s`],
         action: () => this.issue({ t: 'upgrade', id: lead.id, upgrade: up.name }),
       };
     };
@@ -482,7 +487,7 @@ export class Hud {
     return specs;
   }
 
-  /** STOP / ATTACK_MOVE / SELL / EVACUATE / SET_RALLY_POINT and the not-yet-supported rest. */
+  /** Orders from the selected objects' original CommandSet. */
   private orderButton(b: CommandButtonInfo, lead: GameObject, own: GameObject[]): ButtonSpec {
     const base = {
       key: b.name,
@@ -501,6 +506,12 @@ export class Hud {
         return { ...base, enabled: own.some((o) => o.template.locomotor), action: () => this.input.stop() };
       case 'ATTACK_MOVE':
         return { ...base, enabled: own.some((o) => o.template.locomotor && o.template.primary), action: () => this.input.armAttackMove() };
+      case 'GUARD':
+      case 'GUARD_WITHOUT_PURSUIT':
+      case 'GUARD_FLYING_UNITS_ONLY': {
+        const mode = b.command === 'GUARD' ? 'normal' : b.command === 'GUARD_WITHOUT_PURSUIT' ? 'withoutPursuit' : 'air';
+        return { ...base, enabled: own.some((o) => this.game.canGuard(o, mode)), action: () => this.input.armGuard(mode) };
+      }
       case 'SELL':
         return {
           ...base,
@@ -508,6 +519,10 @@ export class Hud {
           details: [`Refund: $${Math.floor(lead.template.buildCost * 0.5)}`],
           action: () => this.issue({ t: 'sell', id: lead.id }),
         };
+      case 'COMBATDROP': {
+        const ids = own.filter((o) => this.game.canCombatDrop(o)).map((o) => o.id);
+        return { ...base, enabled: ids.length > 0, action: () => this.input.armCombatDrop(ids, b.cursor, b.invalidCursor) };
+      }
       case 'EVACUATE':
       case 'EXIT_CONTAINER':
         return { ...base, enabled: this.game.passengersOf(lead).length > 0, action: () => this.issue({ t: 'evacuate', id: lead.id }) };
@@ -585,16 +600,19 @@ export class Hud {
       details: [
         tpl.requiredScience && !this.game.players[this.you]!.sciences.has(tpl.requiredScience)
           ? "Requires a General's promotion"
-          : `Recharge: ${formatTime(tpl.reloadFrames / 15)}`,
+          : `Recharge: ${formatTime(tpl.reloadFrames / SIM_HZ)}`,
       ],
       live,
       // CHECK_LIKE battle-plan buttons show the plan the center is set to.
       checked: b.option > 0 && source.plan?.desired === b.option,
       action: () => {
-        if (b.targeting === 'none') {
+        if (b.command.startsWith('SPECIAL_POWER_CONSTRUCT') && b.object) {
+          const object = this.game.templates.thing(b.object);
+          if (object) this.input.beginPlacement(source, object, power);
+        } else if (b.targeting === 'none') {
           this.issue({ t: 'power', id: source.id, power, x: source.x, y: source.y, target: 0, option: b.option || undefined });
         } else {
-          this.input.armPower(source.id, power, b.targeting, tpl.radiusCursor, b.cursor, b.invalidCursor);
+          this.input.armPower(source.id, power, b.targeting, tpl.radiusCursor, b.cursor, b.invalidCursor, b.radiusCursorType);
         }
       },
     };
@@ -771,7 +789,7 @@ export class Hud {
     if (o.built < 1) lines.push(`Under construction: ${Math.floor(o.built * 100)}%`);
     if (o.template.supplyBoxes > 0) lines.push(`Supplies: $${o.boxes * 75}`);
     if (o.template.gatherer) lines.push(`Carrying ${o.boxes}/${o.template.gatherer.maxBoxes} boxes`);
-    if (o.template.container) {
+    if (o.template.container && !this.game.hidesGarrison(o, this.you)) {
       lines.push(`${o.template.container.kind === 'garrison' ? 'Garrisoned' : 'Passengers'}: ${this.game.passengersOf(o).length}/${o.template.container.slots}`);
     }
     if (o.template.energy) lines.push(`Power: ${o.template.energy > 0 ? '+' : ''}${o.template.energy + (o.energyBonusActive ? o.template.energyBonus : 0)}`);
@@ -811,14 +829,15 @@ export class Hud {
       return;
     }
     const cameo = this.rect('CameoWindow');
-    const portrait = lead.template.block.get('SelectPortrait') ?? lead.template.block.get('ButtonImage');
+    const looks = (lead.disguise && this.game.templates.thing(lead.disguise)) || lead.template;
+    const portrait = looks.block.get('SelectPortrait') ?? looks.block.get('ButtonImage');
     const el = add('cb-portrait', cameo, cameo ? this.ui.cameoBox(portrait, cameo[2] - cameo[0], cameo[3] - cameo[1]) : '');
     if (el) {
       el.innerHTML = `<div class="cb-hp"><div class="cb-hp-fill"></div></div>${selected.length > 1 ? `<div class="cb-group">×${selected.length}</div>` : ''}`;
-      const owner = this.game.players[lead.owner];
-      this.hover(el, () => ({ title: `${owner ? `${owner.name} – ` : ''}${this.objectName(lead.template)}`, lines: this.statusLines(lead) }));
+      const owner = this.game.players[this.game.apparentOwner(lead, this.you)];
+      this.hover(el, () => ({ title: `${owner ? `${owner.name} – ` : ''}${this.objectName(looks)}`, lines: lead.disguise && lead.owner !== this.you ? [] : this.statusLines(lead) }));
     }
-    const upgrades = [...lead.upgrades].map((u) => this.game.templates.upgrade(u)).filter((u) => u?.buttonImage && u.type !== 'PLAYER');
+    const upgrades = [...(lead.disguise && lead.owner !== this.you ? [] : lead.upgrades)].map((u) => this.game.templates.upgrade(u)).filter((u) => u?.buttonImage && u.type !== 'PLAYER');
     upgrades.slice(0, 5).forEach((u, i) => {
       const r = this.rect(`UnitUpgrade${i + 1}`);
       const up = add('cb-upgrade', r, r ? this.ui.cameoBox(u!.buttonImage, r[2] - r[0], r[3] - r[1]) : '');
@@ -844,7 +863,7 @@ export class Hud {
       return;
     }
     const looks = (o.disguise && this.game.templates.thing(o.disguise)) || o.template;
-    const shownOwner = o.disguise ? o.disguiseOwner : o.owner;
+    const shownOwner = this.game.apparentOwner(o, this.you);
     let text = this.objectName(looks);
     if (o.template.supplyBoxes > 0) {
       const format = this.ui.raw('TOOLTIP:SupplyWarehouse') ?? '\n $%d remain';
@@ -880,7 +899,7 @@ export class Hud {
     // IGNORED_IN_GUI (angry mob members): the control bar works through their nexus.
     const selected = this.input.selected().filter((o) => !o.template.kindOf.has('IGNORED_IN_GUI'));
     const lead = selected[0];
-    const signature = `${selected.map((o) => o.id).join(',')}|${(lead?.built ?? 0) >= 1}|${this.game.objects.filter((o) => o.owner === this.you && o.built >= 1).length}|${player.upgrades.size}|${player.researching.size}|${player.sciences.size}|${lead?.upgrades.size ?? 0}|${lead?.queue.length ?? 0}|${lead?.commandSet ?? ''}|${lead ? this.game.passengersOf(lead).length : 0}|${lead?.owner ?? -2}|${lead?.overcharged ?? false}|${lead?.plan?.desired ?? 0}`;
+    const signature = `${selected.map((o) => o.id).join(',')}|${(lead?.built ?? 0) >= 1}|${this.game.objects.filter((o) => o.owner === this.you && o.built >= 1).length}|${player.upgrades.size}|${player.researching.size}|${player.sciences.size}|${lead?.upgrades.size ?? 0}|${lead?.queue.length ?? 0}|${lead?.commandSet ?? ''}|${lead ? this.game.passengersOf(lead).length : 0}|${lead?.owner ?? -2}|${lead?.disguise ?? ''}|${lead ? this.game.apparentOwner(lead, this.you) : -2}|${lead?.overcharged ?? false}|${lead?.plan?.desired ?? 0}`;
     if (signature !== this.signature) {
       this.signature = signature;
       this.buttons = this.buttonsFor(selected);

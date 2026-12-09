@@ -60,6 +60,12 @@ const SCHEMA: Record<Command['t'], readonly Field[]> = {
   rally: [['id', 'int'], ['x', 'coord'], ['y', 'coord']],
   sell: [['id', 'int']],
   selfDestruct: [['transfer', 'bool', true]],
+  // Append new commands: existing command type bytes must stay stable for replay.
+  guard: [['ids', 'ids'], ['x', 'coord'], ['y', 'coord'], ['mode', 'str']],
+  combatDrop: [['ids', 'ids'], ['x', 'coord'], ['y', 'coord'], ['target', 'int', true]],
+  waypoint: [['ids', 'ids'], ['x', 'coord'], ['y', 'coord']],
+  powerConstruct: [['id', 'int'], ['power', 'str'], ['x', 'coord'], ['y', 'coord'], ['angle', 'angle']],
+  formation: [['ids', 'ids']],
 };
 const TYPES = Object.keys(SCHEMA) as Array<Command['t']>;
 const TYPE_INDEX = new Map(TYPES.map((t, i) => [t, i]));

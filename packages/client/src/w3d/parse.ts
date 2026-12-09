@@ -569,6 +569,7 @@ function readRawAnimation(r: Reader, ac: Chunk): W3DAnimation | null {
   for (const c of r.chunks(ac.start, ac.end)) {
     if (c.id === C.ANIMATION_HEADER) {
       anim = {
+        raw: true,
         name: r.str(c.start + 4, W3D_NAME_LEN),
         hierarchyName: r.str(c.start + 20, W3D_NAME_LEN),
         numFrames: r.u32(c.start + 36),

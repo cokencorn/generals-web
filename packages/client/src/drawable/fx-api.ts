@@ -2,6 +2,8 @@ import * as THREE from 'three';
 
 /** The subset of the FX engine the renderer depends on (implemented by `fx/index.ts`). */
 export interface FxContextLike {
+  soundOnly?: boolean;
+  owner?: number;
   position: THREE.Vector3;
   direction?: THREE.Vector3;
   target?: THREE.Vector3;

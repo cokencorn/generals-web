@@ -14,6 +14,10 @@ import { rand, randReal } from './template.ts';
 export interface FxContext {
   /** World position where the FX plays. */
   position: THREE.Vector3;
+  /** Hidden effects still route sound nuggets through the audio event's shroud policy. */
+  soundOnly?: boolean;
+  /** Owning player only for original doFXObj calls, not doFXPos. */
+  owner?: number;
   /** Optional facing (unit vector) used for Offset/orientation (e.g. muzzle direction). */
   direction?: THREE.Vector3;
   /** Optional target position (tracers). */
@@ -105,7 +109,7 @@ export class FxSystem {
   private accumulator = 0;
 
   onViewShake: (intensity: number, position?: THREE.Vector3) => void = () => {};
-  onSound: (name: string, position: THREE.Vector3) => void = () => {};
+  onSound: (name: string, position: THREE.Vector3, owner?: number) => void = () => {};
 
   constructor(scene: THREE.Scene, rules: Rules, loadTexture: (name: string) => Promise<THREE.Texture>) {
     this.scene = scene;
@@ -254,6 +258,7 @@ export class FxSystem {
     // doFXObj passes an override radius of 0; only positional calls carry the caller's radius
     const overrideRadius = ctx.radius ?? 0;
     for (const nugget of nuggets) {
+      if (ctx.soundOnly && nugget.kind !== 'Sound' && nugget.kind !== 'FXListAtBonePos') continue;
       switch (nugget.kind) {
         case 'ParticleSystem':
           this.doParticleNugget(nugget, ctx, mtx, overrideRadius);
@@ -290,7 +295,7 @@ export class FxSystem {
         }
         case 'Sound':
           if (nugget.name) {
-            this.onSound(nugget.name, ctx.position);
+            this.onSound(nugget.name, ctx.position, ctx.owner);
           }
           break;
         case 'FXListAtBonePos':
@@ -370,7 +375,7 @@ export class FxSystem {
     for (const bone of bones) {
       bone.updateWorldMatrix(true, false);
       const position = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld);
-      const sub: FxContext = { position, groundHeight: ctx.groundHeight, radius: ctx.radius };
+      const sub: FxContext = { position, groundHeight: ctx.groundHeight, radius: ctx.radius, soundOnly: ctx.soundOnly };
       if (orient) {
         sub.direction = new THREE.Vector3().setFromMatrixColumn(bone.matrixWorld, 0).normalize();
       }

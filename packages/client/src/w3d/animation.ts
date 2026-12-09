@@ -2,19 +2,40 @@
  * W3D hierarchy animation → THREE.AnimationClip.
  *
  * HTreeClass::Anim_Update: pivot = parent * base * T(anim translation) * R(anim rotation), i.e. the
- * animated local transform is position = baseT + baseR·t, rotation = baseR·q. Channels are sampled
- * per integer frame (the engine's HRawAnim path also snaps to integer frames).
+ * animated local transform is position = baseT + baseR·t, rotation = baseR·q. Raw animations snap to nearest frames (HTreeClass raw overload); compressed transforms interpolate.
  */
 import * as THREE from 'three';
 import { visibilityNodeName, type HierarchyInfo } from './hierarchy.ts';
 import { AnimChannel, type W3DAnimation } from './types.ts';
+
+const timing = new WeakMap<THREE.AnimationClip, { frames: number; rate: number }>();
+
+/** W3DModelDraw uses frame count / FPS for distance-based playback multipliers. */
+export function naturalAnimationDuration(clip: THREE.AnimationClip): number {
+  const info = timing.get(clip);
+  return info ? info.frames / info.rate : clip.duration;
+}
+
+/** W3DModelDraw chooses inclusive integer frame indices, never a fractional random pose. */
+export function randomAnimationStart(clip: THREE.AnimationClip, random: number): number {
+  const info = timing.get(clip);
+  return info ? Math.min(info.frames - 1, Math.floor(Math.max(0, random) * info.frames)) / info.rate : random * clip.duration;
+}
+
+/** Original maintain-frame remapping truncates after multiplying by the new frame count. */
+export function maintainedAnimationStart(clip: THREE.AnimationClip, fraction: number): number {
+  const info = timing.get(clip);
+  // Clamp the original expression at frame zero so a transition at its first frame cannot
+  // start backwards (the legacy expression can produce -1 at exactly zero).
+  return info ? Math.max(0, Math.min(info.frames - 1, Math.trunc(fraction * info.frames - 1))) / info.rate : fraction * clip.duration;
+}
 
 export function buildClip(name: string, anim: W3DAnimation, hierarchy: HierarchyInfo): THREE.AnimationClip {
   const frames = Math.max(anim.numFrames, 1);
   const rate = anim.frameRate > 0 ? anim.frameRate : 30;
   const times = new Float32Array(frames);
   for (let f = 0; f < frames; f++) {
-    times[f] = f / rate;
+    times[f] = (anim.raw ? Math.max(0, f - 0.5) : f) / rate;
   }
 
   interface PivotChannels {
@@ -55,7 +76,7 @@ export function buildClip(name: string, anim: W3DAnimation, hierarchy: Hierarchy
         t.set(ch.x?.[f] ?? 0, ch.y?.[f] ?? 0, ch.z?.[f] ?? 0).applyQuaternion(base.quaternion).add(base.position);
         t.toArray(values, f * 3);
       }
-      tracks.push(new THREE.VectorKeyframeTrack(`${node}.position`, times, values));
+      tracks.push(new THREE.VectorKeyframeTrack(`${node}.position`, times, values, anim.raw ? THREE.InterpolateDiscrete : THREE.InterpolateLinear));
     }
     if (ch.q) {
       const values = new Float32Array(frames * 4);
@@ -64,7 +85,7 @@ export function buildClip(name: string, anim: W3DAnimation, hierarchy: Hierarchy
         out.multiplyQuaternions(base.quaternion, q).normalize();
         out.toArray(values, f * 4);
       }
-      tracks.push(new THREE.QuaternionKeyframeTrack(`${node}.quaternion`, times, values));
+      tracks.push(new THREE.QuaternionKeyframeTrack(`${node}.quaternion`, times, values, anim.raw ? THREE.InterpolateDiscrete : THREE.InterpolateLinear));
     }
   }
 
@@ -84,5 +105,9 @@ export function buildClip(name: string, anim: W3DAnimation, hierarchy: Hierarchy
     tracks.push(new THREE.BooleanKeyframeTrack(`${visibilityNodeName(hierarchy.names[vis.pivot]!)}.visible`, keyTimes, keyValues));
   }
 
-  return new THREE.AnimationClip(name, frames / rate, tracks);
+  // Animatable3DObjClass wraps/clamps at NumFrames - 1, not NumFrames.
+  // A single-frame clip is static; use a positive duration to avoid zero-length repeat loops.
+  const clip = new THREE.AnimationClip(name, Math.max(1, frames - 1) / rate, tracks);
+  timing.set(clip, { frames, rate });
+  return clip;
 }

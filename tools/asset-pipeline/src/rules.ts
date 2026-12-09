@@ -60,29 +60,32 @@ function define(registry: RuleRegistry, entry: IniEntry): void {
   byName.set(name, { type, name, entry });
 }
 
-/**
- * Expands `ObjectReskin New Base` into a full object: the base's fields followed by the
- * reskin's own fields (later fields win when read), mirroring the engine's template copy.
- */
+/** Resolve reskins with the engine's copied-module replacement semantics. */
 function resolveReskins(registry: RuleRegistry): void {
   const objects = registry.get('Object');
-  if (!objects) {
-    return;
-  }
-  for (const def of objects.values()) {
-    if (def.entry.key !== 'ObjectReskin') {
-      continue;
-    }
+  if (!objects) return;
+  const resolved = new Set<string>();
+  const resolving = new Set<string>();
+  const resolve = (def: Definition): void => {
+    if (resolved.has(def.name) || def.entry.key !== 'ObjectReskin') return;
+    if (resolving.has(def.name)) throw new Error(`Cyclic ObjectReskin: ${def.name}`);
+    resolving.add(def.name);
     const baseName = def.entry.value.split(/\s+/)[1];
     const base = baseName ? objects.get(baseName) : undefined;
-    if (!base) {
-      throw new Error(`${def.entry.source}: reskin base ${baseName} not found`);
-    }
+    if (!base) throw new Error(`${def.entry.source}: reskin base ${baseName} not found`);
+    resolve(base);
+    const own = def.entry.children ?? [];
+    // ThingFactory::parseObjectDefinition marks inherited modules copied-from-default.
+    // The first new Draw removes the inherited draw interface, even with a new tag.
+    const replacesDraw = own.some((c) => c.key.toLowerCase() === 'draw' && c.children);
     def.entry = {
       ...def.entry,
-      children: [...(base.entry.children ?? []), ...(def.entry.children ?? [])],
+      children: [...(base.entry.children ?? []).filter((c) => !replacesDraw || c.key.toLowerCase() !== 'draw'), ...own],
     };
-  }
+    resolving.delete(def.name);
+    resolved.add(def.name);
+  };
+  for (const def of objects.values()) resolve(def);
 }
 
 /** Walks every value in an entry tree. */

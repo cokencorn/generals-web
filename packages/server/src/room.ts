@@ -23,6 +23,8 @@ import {
   encodePingFrame,
   encodeTurnFrame,
   type ClientMessage,
+  type CommunicationMessage,
+  type CommunicationRequest,
   type FactionChoice,
   type MapInfo,
   type PlayerSetup,
@@ -37,6 +39,8 @@ export interface Client {
   room: Room | undefined;
   /** Round trip (ms) from the last ping. */
   ping: number;
+  /** Last chat or beacon (ms), for the flood limit. */
+  lastCommunication?: number;
 }
 
 interface Seat {
@@ -65,8 +69,8 @@ export interface Handoff {
   max: number;
   seed: number;
   players: PlayerSetup[];
-  /** Indexed by game slot. */
-  seats: Array<{ name: string; token: string }>;
+  /** Indexed by game slot. Team decides who sees ally chat and beacons. */
+  seats: Array<{ name: string; token: string; team: number }>;
 }
 
 /** What a room needs from the process it lives in. */
@@ -122,6 +126,7 @@ export class Room {
   private startInfo: { seed: number; players: PlayerSetup[] } | undefined;
   /** Turns that carried commands, for replay on rejoin. */
   private history: Array<{ n: number; cmds: RawCommand[] }> = [];
+  private readonly beacons = new Map<number, Extract<CommunicationMessage, { t: 'beacon' }>>();
   private readonly hashes = new Map<number, Map<number, number>>();
   /** Until then (ms), a seat that has never attached still holds up the match start. */
   private attachDeadline = 0;
@@ -145,7 +150,7 @@ export class Room {
       name: s.name,
       faction: 'Random',
       color: 0,
-      team: 0,
+      team: s.team,
       ready: true,
       loaded: false,
       token: s.token,
@@ -184,6 +189,34 @@ export class Room {
       host: this.host,
       seats: this.seats.flatMap((s, slot) => (s ? [{ slot, name: s.name, faction: s.faction, color: s.color, team: s.team, ready: s.ready, ping: s.client?.ping ?? 0 }] : [])),
     };
+  }
+
+  /** Communication uses authenticated seat identity; ally messages never reach opponents. */
+  communicate(client: Client, request: CommunicationRequest): void {
+    const slot = this.slotOf(client);
+    const sender = this.seats[slot];
+    if (!sender) return;
+    const now = Date.now();
+    if (now - (client.lastCommunication ?? 0) < 300) return;
+    let message: CommunicationMessage;
+    if (request.t === 'chat') {
+      if (typeof request.text !== 'string') return;
+      const text = request.text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 256);
+      if (!text) return;
+      message = { t: 'chat', slot: this.started ? sender.gameSlot : slot, name: sender.name, text, allies: request.allies === true };
+    } else {
+      if (!this.started || !Number.isFinite(request.x) || !Number.isFinite(request.y) || request.x < 0 || request.y < 0 || request.x > 100000 || request.y > 100000) return;
+      message = { t: 'beacon', slot: sender.gameSlot, x: request.x, y: request.y, remove: request.remove === true };
+    }
+    if (message.t === 'beacon') {
+      if (message.remove) this.beacons.delete(message.slot);
+      else this.beacons.set(message.slot, message);
+    }
+    client.lastCommunication = now;
+    const alliesOnly = message.t === 'beacon' || message.allies;
+    for (const seat of this.occupied()) {
+      if (!alliesOnly || seat === sender || (sender.team > 0 && seat.team === sender.team)) send(seat.client, message);
+    }
   }
 
   /** Every member gets the room (with their own seat index). */
@@ -315,7 +348,7 @@ export class Room {
       max: this.max,
       seed,
       players,
-      seats: members.map((s) => ({ name: s.name, token: s.token })),
+      seats: members.map((s) => ({ name: s.name, token: s.token, team: s.team })),
     });
     for (const s of members) send(s.client, { t: 'start', seed, map: this.map, players, you: s.gameSlot, token: s.token, ...(ws ? { ws } : {}) });
     if (ws) {
@@ -468,6 +501,10 @@ export class Room {
     if (previous && previous !== client) previous.socket.close();
     send(client, { t: 'start', seed: this.startInfo.seed, map: this.map, players: this.startInfo.players, you: seat.gameSlot, token: seat.token });
     sendBinary(client, encodeHistoryFrame(this.turn, this.history));
+    for (const [slot, beacon] of this.beacons) {
+      const author = this.startInfo.players[slot];
+      if (slot === seat.gameSlot || (seat.team > 0 && author?.team === seat.team)) send(client, beacon);
+    }
     send(client, { t: 'go' });
     this.broadcast({ t: 'back', slot: seat.gameSlot });
     console.log(`[${this.id}] player ${seat.gameSlot} rejoined at turn ${this.turn}`);

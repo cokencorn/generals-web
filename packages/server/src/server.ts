@@ -315,6 +315,10 @@ function onMessage(client: Client, msg: ClientMessage): void {
     if (message) send(client, { t: 'error', message });
   };
   switch (msg.t) {
+    case 'chat':
+    case 'beacon':
+      room?.communicate(client, msg);
+      break;
     case 'hello':
       client.name = String(msg.name ?? '').trim().slice(0, 24) || 'Commander';
       void refreshMaps().then(() => {

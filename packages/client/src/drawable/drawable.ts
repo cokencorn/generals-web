@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { W3DAssetManager } from '../w3d/index.ts';
 import { findBone, setTeamColor } from '../w3d/index.ts';
 import { cloneW3DMaterial } from '../w3d/materials.ts';
+import { naturalAnimationDuration, randomAnimationStart, maintainedAnimationStart } from '../w3d/animation.ts';
 import { bestState, type AnimEntry, type ConditionStateInfo, type DrawModuleData } from './draw-module.ts';
 import type { FxApi, ParticleHandleLike } from './fx-api.ts';
 
@@ -24,6 +25,8 @@ export interface DrawUpdate {
   /** Turret elevation in radians (TurretPitch bones). */
   turretPitch?: number;
   built: number;
+  /** Explicit duration assigned by a logic module, in seconds. */
+  animationDuration?: number;
   /** Rounds left per weapon slot (launch-bone missiles, WeaponHideShowBone). */
   clips?: Record<string, { remaining: number; max: number }>;
   /** Current locomotor top speed (units/s), for tread thresholds. */
@@ -33,6 +36,7 @@ export interface DrawUpdate {
   airborne?: boolean;
   /** Steering angle of the front wheels (radians), from the wheel physics. */
   wheelAngle?: number;
+  wheelOffsets?: { frontLeft: number; frontRight: number; rearLeft: number; rearRight: number };
 }
 
 interface BoneRest {
@@ -60,7 +64,7 @@ interface ModuleInstance {
   treadDebris: ParticleHandleLike[];
   truckFx: { dust?: ParticleHandleLike; dirt?: ParticleHandleLike; powerslide?: ParticleHandleLike };
   rearWheelRotation: number;
-  wheels: Array<BoneRest & { front: boolean }>;
+  wheels: Array<BoneRest & { front: boolean; side: 'frontLeft' | 'frontRight' | 'rearLeft' | 'rearRight' }>;
   wheelRotation: number;
   turret: BoneRest | undefined;
   turretPitch: BoneRest | undefined;
@@ -120,6 +124,7 @@ export class Drawable {
   /** Selection flash (Drawable::flashAsSelected): seconds since it started, or -1 when idle. */
   private flashTime = -1;
   private animationsPaused = false;
+  private animationsUnderpowered = false;
   private readonly flashMaterials = new Map<THREE.Material, THREE.MeshLambertMaterial | THREE.MeshBasicMaterial>();
 
   /** Makes the whole drawable translucent (own stealthed units); 1 restores shared materials. */
@@ -420,20 +425,20 @@ export class Drawable {
         mesh.material = Array.isArray(mesh.material) ? materials : materials[0]!;
       });
     }
-    const wheelBones: Array<[string | undefined, boolean]> = [
-      [d.wheels.frontLeft, true],
-      [d.wheels.frontRight, true],
-      [d.wheels.midFrontLeft, true],
-      [d.wheels.midFrontRight, true],
-      [d.wheels.rearLeft, false],
-      [d.wheels.rearRight, false],
-      [d.wheels.midRearLeft, false],
-      [d.wheels.midRearRight, false],
+    const wheelBones: Array<[string | undefined, boolean, 'frontLeft' | 'frontRight' | 'rearLeft' | 'rearRight']> = [
+      [d.wheels.frontLeft, true, 'frontLeft'],
+      [d.wheels.frontRight, true, 'frontRight'],
+      [d.wheels.midFrontLeft, true, 'frontLeft'],
+      [d.wheels.midFrontRight, true, 'frontRight'],
+      [d.wheels.rearLeft, false, 'rearLeft'],
+      [d.wheels.rearRight, false, 'rearRight'],
+      [d.wheels.midRearLeft, false, 'rearLeft'],
+      [d.wheels.midRearRight, false, 'rearRight'],
     ];
-    for (const [name, front] of wheelBones) {
+    for (const [name, front, side] of wheelBones) {
       const bone = name ? this.bone(m, name) : undefined;
       if (bone) {
-        m.wheels.push({ ...this.rest(bone), front });
+        m.wheels.push({ ...this.rest(bone), front, side });
       }
     }
   }
@@ -542,13 +547,13 @@ export class Drawable {
       let start = backwards ? clip.duration : 0;
       const maintain = (f: Set<string>): string[] => [...f].filter((x) => x.startsWith('MAINTAIN_FRAME_ACROSS_STATES'));
       if (state.flags.has('RANDOMSTART')) {
-        start = Math.random() * clip.duration;
+        start = randomAnimationStart(clip, Math.random());
       } else if (state.flags.has('START_FRAME_FIRST')) {
         start = 0;
       } else if (state.flags.has('START_FRAME_LAST')) {
         start = clip.duration;
       } else if (previous && previous !== state && prevFraction >= 0 && maintain(state.flags).some((f) => previous.flags.has(f))) {
-        start = prevFraction * clip.duration;
+        start = maintainedAnimationStart(clip, prevFraction);
       }
       action.time = start;
       action.play();
@@ -564,14 +569,16 @@ export class Drawable {
    * RESTART_ANIM_WHEN_COMPLETE replays, DistanceCovered anims match the unit's speed, and
    * getShouldAnimate pauses everything while the object is disabled.
    */
-  private updateAnimation(m: ModuleInstance, speed: number): void {
+  private updateAnimation(m: ModuleInstance, speed: number, duration?: number): void {
     const action = m.action;
     const state = m.state;
     if (!action || !state) return;
-    if (state.mode !== 'MANUAL') action.paused = this.animationsPaused;
+    if (state.mode !== 'MANUAL') action.paused = this.animationsPaused || (this.animationsUnderpowered && m.data.animationsRequirePower);
     const entry = m.animEntry;
-    if (entry?.distance && speed > 0) {
-      const clip = action.getClip().duration;
+    if (duration && duration > 0 && state.mode !== 'MANUAL') {
+      action.timeScale = naturalAnimationDuration(action.getClip()) / duration * Math.sign(action.timeScale || 1);
+    } else if (entry?.distance && speed > 0) {
+      const clip = naturalAnimationDuration(action.getClip());
       const desired = entry.distance / speed;
       action.timeScale = (clip / Math.max(0.01, desired)) * Math.sign(action.timeScale || 1);
     } else if (entry && m.animSpeed !== undefined && !entry.distance) {
@@ -587,8 +594,9 @@ export class Drawable {
   }
 
   /** Drawable::getShouldAnimate: hacked, EMP'd, paralysed or unmanned objects freeze. */
-  setAnimationsPaused(paused: boolean): void {
+  setAnimationsPaused(paused: boolean, underpowered = false): void {
     this.animationsPaused = paused;
+    this.animationsUnderpowered = underpowered;
   }
 
   /** World position and forward direction of a weapon's fire bone (falls back to the model top). */
@@ -831,7 +839,7 @@ export class Drawable {
     if (!m.wheels.length) return;
     const spin = (d.tireRotationMultiplier || 0.2) * u.speed * dt;
     m.wheelRotation += spin;
-    m.rearWheelRotation += spin + (turning ? d.powerslideRotation * Math.sign(u.speed || 1) * dt * 30 : 0);
+    m.rearWheelRotation += spin + (turning ? d.powerslideRotation * (d.tireRotationMultiplier || 0.2) * Math.sign(u.speed || 1) * dt * 30 : 0);
     const steer = Math.max(-0.5, Math.min(0.5, u.wheelAngle ?? u.yawRate * 0.35));
     for (const w of m.wheels) {
       const q = w.rest.clone();
@@ -840,6 +848,8 @@ export class Drawable {
       }
       q.multiply(new THREE.Quaternion().setFromAxisAngle(Y_AXIS, w.front ? m.wheelRotation : m.rearWheelRotation));
       w.bone.quaternion.copy(q);
+      w.bone.position.copy(w.restPosition);
+      w.bone.position.z += u.wheelOffsets?.[w.side] ?? 0;
     }
   }
 
@@ -906,7 +916,7 @@ export class Drawable {
       } else if (m.object.position.z !== 0) {
         m.object.position.z = 0;
       }
-      this.updateAnimation(m, Math.abs(u.speed));
+      this.updateAnimation(m, Math.abs(u.speed), u.animationDuration);
       this.updateClipBones(m, u.clips);
       if (m.mixer) {
         m.mixer.update(dt);
@@ -920,7 +930,7 @@ export class Drawable {
       }
       if (m.turretPitch) {
         // Raising the barrel = negative rotation about the bone's Y (X forward, Z up).
-        m.turretPitch.bone.quaternion.copy(m.turretPitch.rest).multiply(new THREE.Quaternion().setFromAxisAngle(Y_AXIS, -(u.turretPitch ?? 0)));
+        m.turretPitch.bone.quaternion.copy(m.turretPitch.rest).multiply(new THREE.Quaternion().setFromAxisAngle(Y_AXIS, -((u.turretPitch ?? 0) + (m.state?.turretArtPitch ?? 0))));
       }
       for (const r of m.recoil.values()) {
         r.kick = Math.max(0, r.kick - dt * 12);

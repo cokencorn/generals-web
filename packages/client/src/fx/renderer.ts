@@ -8,6 +8,7 @@
  * straight to the sRGB canvas, so blending happens in gamma space like the original D3D8 renderer.
  */
 import * as THREE from 'three';
+import { effectsVisible } from './visibility.ts';
 import type { ParticleManager, ParticleSystem } from './particles.ts';
 import { SHADER_ADDITIVE, SHADER_ALPHA, SHADER_ALPHA_TEST, SHADER_MULTIPLY, TYPE_STREAK } from './template.ts';
 
@@ -401,7 +402,7 @@ export class ParticleRenderer {
   /** Writes all systems; `alpha` interpolates between the previous and current logic frame. */
   writeSystems(manager: ParticleManager, alpha: number): void {
     for (const sys of manager.systems) {
-      if (sys.aliveCount === 0 || sys.removed) {
+      if (sys.aliveCount === 0 || sys.removed || !effectsVisible(sys.visibilityOwner ?? sys.master?.visibilityOwner ?? null)) {
         continue;
       }
       const t = sys.template;

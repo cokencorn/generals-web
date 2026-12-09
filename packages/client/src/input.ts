@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { raycastBridges } from './bridges.ts';
-import type { Command } from '@gw/protocol/index.ts';
+import { isTextEntry } from './keyboard.ts';
+import type { Command, GuardMode } from '@gw/protocol/index.ts';
 import type { Game, GameObject } from '@gw/sim/game.ts';
 import type { ThingTemplate } from '@gw/sim/templates.ts';
 import type { Terrain } from './terrain.ts';
@@ -8,6 +9,7 @@ import type { WorldView } from './world-view.ts';
 import type { W3DAssetManager } from './w3d/index.ts';
 
 export interface Placement {
+  power?: string;
   dozer: number;
   template: ThingTemplate;
   angle: number;
@@ -26,12 +28,17 @@ export class InputController {
   readonly selection = new Set<number>();
   placement: Placement | undefined;
   attackMoveArmed = false;
+  beaconArmed = false;
+  readonly beacons = new Map<number, { x: number; y: number }>();
+  onBeacon: (x: number, y: number, remove: boolean) => void = () => {};
+  guardTargeting: { ids: number[]; mode: GuardMode; radius: number } | undefined;
   /** Building waiting for a rally-point click (Set Rally Point button). */
   rallyArmed: number | undefined;
   /** Armed special power waiting for a target click. */
-  powerTargeting: { source: number; power: string; targeting: 'position' | 'object'; radius: number; cursor?: string; invalidCursor?: string } | undefined;
+  powerTargeting: { source: number; power: string; targeting: 'position' | 'object'; radius: number; cursor?: string; invalidCursor?: string; radiusCursorType?: string } | undefined;
   /** Armed object-targeted unit command (Terrorist car bomb). */
   commandTargeting:
+    | { t: 'combatDrop'; ids: number[]; cursor?: string; invalidCursor?: string }
     | { t: 'carBomb' | 'infiltrate'; ids: number[]; cursor?: string; invalidCursor?: string }
     | { t: 'fireWeapon'; ids: number[]; slot: number; targeting: 'position' | 'object'; cursor?: string; invalidCursor?: string }
     | undefined;
@@ -45,6 +52,7 @@ export class InputController {
   dragRect: { x0: number; y0: number; x1: number; y1: number } | undefined;
   hoverId: number | undefined;
   private readonly groups = new Map<string, number[]>();
+  private forceFireHeld = false;
   private readonly raycaster = new THREE.Raycaster();
   onChange: () => void = () => {};
   onCommand: (cmd: Command) => void = () => {};
@@ -79,12 +87,22 @@ export class InputController {
     window.addEventListener('mousemove', (e) => this.onMouseMove(e));
     window.addEventListener('mouseup', (e) => this.onMouseUp(e));
     window.addEventListener('keydown', (e) => this.onKey(e));
+    window.addEventListener('keyup', (e) => { this.forceFireHeld = e.ctrlKey; });
+    window.addEventListener('blur', () => { this.forceFireHeld = false; });
   }
 
   selected(): GameObject[] {
     // TheGameLogic->deselectObject: things that became unselectable (sold, hijacked) drop out.
-    for (const id of this.selection) if (this.game.get(id)?.unselectable) this.selection.delete(id);
+    for (const id of this.selection) {
+      const o = this.game.get(id);
+      if (!o || !this.canSelect(o)) this.selection.delete(id);
+    }
+    if (this.hoverId !== undefined && !this.world.isShown(this.hoverId)) this.hoverId = undefined;
     return [...this.selection].map((id) => this.game.get(id)).filter((o): o is GameObject => o !== undefined);
+  }
+
+  private canSelect(o: GameObject): boolean {
+    return !o.dead && !o.masked && !o.unselectable && o.template.kindOf.has('SELECTABLE') && !o.template.kindOf.has('NO_SELECT') && this.world.isShown(o.id);
   }
 
   private mouseNdc(e: MouseEvent): THREE.Vector2 {
@@ -140,7 +158,20 @@ export class InputController {
   }
 
   private onMouseDown(e: MouseEvent): void {
-    if (e.altKey || e.button === 1) {
+    this.forceFireHeld = e.ctrlKey;
+    if (this.beaconArmed && e.button === 0) {
+      const ground = this.groundAt(e);
+      if (ground) this.onBeacon(ground.x, ground.y, false);
+      this.cancelModes();
+      return;
+    }
+    if (e.altKey && (e.button === 0 || e.button === 2)) {
+      const p = this.groundAt(e);
+      if (p) this.radarOrder(p.x, p.y, true);
+      e.preventDefault();
+      return;
+    }
+    if (e.button === 1) {
       return;
     }
     if (e.button === 0) {
@@ -151,6 +182,16 @@ export class InputController {
       }
       if (this.attackMoveArmed) {
         this.issueAttackMove(e);
+        return;
+      }
+      if (this.guardTargeting) {
+        const ground = this.groundAt(e);
+        if (ground) {
+          const { ids, mode } = this.guardTargeting;
+          this.onCommand({ t: 'guard', ids, mode, x: ground.x, y: ground.y });
+          this.onOrderMarker(ground.x, ground.y, false);
+          this.cancelModes();
+        }
         return;
       }
       if (this.rallyArmed !== undefined) {
@@ -164,6 +205,19 @@ export class InputController {
       }
       if (this.powerTargeting) {
         this.issuePower(e);
+        return;
+      }
+      if (this.commandTargeting?.t === 'combatDrop') {
+        const armed = this.commandTargeting;
+        const target = this.pick(e);
+        const ground = this.groundAt(e);
+        const building = target?.template.isStructure ? target : undefined;
+        const ids = armed.ids.filter((id) => { const c = this.game.get(id); return c && this.game.canCombatDrop(c, building); });
+        if (ground && ids.length) {
+          this.onCommand({ t: 'combatDrop', ids, x: ground.x, y: ground.y, target: building?.id });
+          this.onOrderMarker(ground.x, ground.y, false);
+        }
+        this.cancelModes();
         return;
       }
       if (this.commandTargeting?.t === 'fireWeapon') {
@@ -192,18 +246,24 @@ export class InputController {
         this.cancelModes();
         return;
       }
+      if (e.ctrlKey) {
+        this.issueForceFire(e);
+        return;
+      }
       const rect = this.element.getBoundingClientRect();
       this.dragRect = { x0: e.clientX - rect.left, y0: e.clientY - rect.top, x1: e.clientX - rect.left, y1: e.clientY - rect.top };
     } else if (e.button === 2) {
-      if (this.placement || this.attackMoveArmed || this.powerTargeting || this.commandTargeting || this.rallyArmed !== undefined) {
+      if (this.beaconArmed || this.placement || this.attackMoveArmed || this.guardTargeting || this.powerTargeting || this.commandTargeting || this.rallyArmed !== undefined) {
         this.cancelModes();
         return;
       }
-      this.contextOrder(e);
+      if (e.ctrlKey) this.issueForceFire(e);
+      else this.contextOrder(e);
     }
   }
 
   private onMouseMove(e: MouseEvent): void {
+    this.forceFireHeld = e.ctrlKey;
     this.overView = e.target === this.element;
     this.mouseX = e.clientX;
     this.mouseY = e.clientY;
@@ -212,8 +272,8 @@ export class InputController {
       this.dragRect.x1 = e.clientX - rect.left;
       this.dragRect.y1 = e.clientY - rect.top;
     }
-    if (this.powerTargeting && e.target === this.element) {
-      this.cursorGround = this.groundAt(e) ?? undefined;
+    if (this.powerTargeting || this.guardTargeting) {
+      this.cursorGround = e.target === this.element ? this.groundAt(e) ?? undefined : undefined;
     }
     if (this.placement) {
       this.updateGhost(e);
@@ -241,7 +301,7 @@ export class InputController {
       this.boxSelect(r);
     } else {
       const hit = this.pick(e);
-      if (hit) {
+      if (hit && this.canSelect(hit)) {
         if (e.shiftKey && this.selection.has(hit.id)) {
           this.selection.delete(hit.id);
         } else if (hit.owner === this.you || this.selection.size === 0) {
@@ -275,7 +335,7 @@ export class InputController {
     const [x0, x1] = [Math.min(r.x0, r.x1), Math.max(r.x0, r.x1)];
     const [y0, y1] = [Math.min(r.y0, r.y1), Math.max(r.y0, r.y1)];
     const inBox = this.game.objects.filter((o) => {
-      if (o.owner !== this.you || o.masked || o.unselectable || o.template.kindOf.has('CLICK_THROUGH')) {
+      if (o.owner !== this.you || !this.canSelect(o) || o.template.kindOf.has('CLICK_THROUGH')) {
         return false;
       }
       const pos = this.world.positionOf(o.id);
@@ -312,7 +372,7 @@ export class InputController {
     const target = this.pick(e);
     const units = mine.filter((o) => o.template.locomotor);
     const ids = units.map((o) => o.id);
-    if (target && target.owner >= 0 && target.owner !== this.you) {
+    if (target && mine.some((o) => this.game.appearsEnemy(o, target))) {
       const attackers = mine.filter((o) => (o.template.locomotor || o.template.kindOf.has('SPAWNS_ARE_THE_WEAPONS')) && this.game.commandedBy(o).some((u) => this.game.weaponFor(u, target)));
       if (attackers.length) {
         this.onCommand({ t: 'attack', ids: attackers.map((o) => o.id), target: target.id });
@@ -320,7 +380,7 @@ export class InputController {
         return;
       }
     }
-    if (target && target.owner >= 0 && target.owner !== this.you) {
+    if (target && mine.some((o) => this.game.appearsEnemy(o, target))) {
       // Hijacker / Saboteur: the context action on an enemy vehicle or building.
       const infiltrators = units.filter((o) => this.game.canInfiltrate(o, target));
       if (infiltrators.length) {
@@ -330,7 +390,7 @@ export class InputController {
       }
     }
     // Pilots board their own vehicles to hand over their rank (not only containers).
-    if (target && (target.template.container || units.some((o) => this.game.canPilotBoard(o, target)))) {
+    if (target && (target.template.container || units.some((o) => (this.game.canCrewVehicle(o, target) || this.game.canPilotBoard(o, target))))) {
       const boarders = units.filter((o) => this.game.canEnter(o, target));
       if (boarders.length) {
         this.onCommand({ t: 'enter', ids: boarders.map((o) => o.id), target: target.id });
@@ -346,8 +406,8 @@ export class InputController {
         return;
       }
     }
-    if (target && target.owner === this.you && target.template.isStructure && target.built >= 1 && target.health < target.maxHealth) {
-      const repairers = units.filter((o) => o.template.repairRate > 0);
+    if (target) {
+      const repairers = units.filter((o) => this.game.canRepair(o, target));
       if (repairers.length) {
         this.onCommand({ t: 'repair', ids: repairers.map((o) => o.id), target: target.id });
         return;
@@ -382,6 +442,26 @@ export class InputController {
     }
   }
 
+  /** Radar orders and original Alt-click waypoint placement share world-coordinate commands. */
+  radarOrder(x: number, y: number, waypoint = false): void {
+    const mine = this.selected().filter((o) => o.owner === this.you);
+    const ids = mine.filter((o) => o.template.locomotor).map((o) => o.id);
+    if (this.beaconArmed) {
+      this.onBeacon(x, y, false);
+      this.cancelModes();
+    } else if (this.guardTargeting) {
+      this.onCommand({ t: 'guard', ids: this.guardTargeting.ids, x, y, mode: this.guardTargeting.mode });
+      this.cancelModes();
+    } else if (ids.length) {
+      this.onCommand(waypoint ? { t: 'waypoint', ids, x, y } : { t: 'move', ids, x, y, attackMove: this.attackMoveArmed });
+      this.attackMoveArmed = false;
+    } else {
+      for (const b of mine.filter((o) => o.template.canProduce)) this.onCommand({ t: 'rally', id: b.id, x, y });
+    }
+    this.onOrderMarker(x, y, false);
+    this.onChange();
+  }
+
   private issueAttackMove(e: MouseEvent): void {
     const ground = this.groundAt(e);
     const ids = this.selected().filter((o) => o.owner === this.you && o.template.locomotor).map((o) => o.id);
@@ -393,12 +473,43 @@ export class InputController {
     this.onChange();
   }
 
+  /** CommandXlat force-attack: Ctrl-click can target the ground, allies, or neutral objects. */
+  private issueForceFire(e: MouseEvent): void {
+    const target = this.pick(e);
+    const ground = this.groundAt(e);
+    if (!target && !ground) return;
+    const selected = this.selected().filter((o) => o.owner === this.you);
+    const units = new Set(selected.flatMap((o) => this.game.commandedBy(o)));
+    const slots = new Map<number, number[]>();
+    for (const o of units) {
+      const slot = this.game.forceFireSlot(o, target);
+      if (slot !== undefined) slots.set(slot, [...(slots.get(slot) ?? []), o.id]);
+    }
+    for (const [slot, ids] of slots) {
+      this.onCommand(target
+        ? { t: 'fireWeapon', ids, slot, target: target.id }
+        : { t: 'fireWeapon', ids, slot, x: ground!.x, y: ground!.y });
+    }
+    if (slots.size) this.onOrderMarker(target?.x ?? ground!.x, target?.y ?? ground!.y, true);
+  }
+
   private onKey(e: KeyboardEvent): void {
-    if (e.target instanceof HTMLInputElement) {
+    this.forceFireHeld = e.ctrlKey;
+    if (isTextEntry(e.target)) {
       return;
     }
     const key = e.key.toLowerCase();
-    if (key === 'escape') {
+    if (key === 'f' && e.ctrlKey) {
+      const ids = this.selected().filter((o) => o.owner === this.you).map((o) => o.id);
+      if (ids.length && !e.repeat) this.onCommand({ t: 'formation', ids });
+      e.preventDefault();
+    } else if (key === 'b' && e.ctrlKey) {
+      this.armBeacon();
+      e.preventDefault();
+    } else if (key === 'delete' && this.beacons.has(this.you)) {
+      this.onBeacon(0, 0, true);
+      e.preventDefault();
+    } else if (key === 'escape') {
       this.cancelModes();
     } else if (/^[1-9]$/.test(key) && (e.ctrlKey || e.metaKey)) {
       this.groups.set(key, [...this.selection]);
@@ -420,6 +531,7 @@ export class InputController {
 
   /** Called by the HUD for the Stop / Attack-move buttons. */
   stop(): void {
+    this.cancelModes();
     const ids = this.selected().filter((o) => o.owner === this.you).map((o) => o.id);
     if (ids.length) {
       this.onCommand({ t: 'stop', ids });
@@ -427,14 +539,24 @@ export class InputController {
   }
 
   armAttackMove(): void {
+    this.cancelModes();
     this.attackMoveArmed = true;
     this.onChange();
   }
 
-  /** Arms a special power; the next left click picks its target. */
-  armPower(source: number, power: string, targeting: 'position' | 'object', radius: number, cursor?: string, invalidCursor?: string): void {
+  armGuard(mode: GuardMode): void {
+    const units = this.selected().filter((o) => o.owner === this.you && this.game.canGuard(o, mode));
     this.cancelModes();
-    this.powerTargeting = { source, power, targeting, radius, cursor, invalidCursor };
+    if (units.length) {
+      this.guardTargeting = { ids: units.map((o) => o.id), mode, radius: Math.max(...units.map((o) => this.game.guardRange(o))) };
+    }
+    this.onChange();
+  }
+
+  /** Arms a special power; the next left click picks its target. */
+  armPower(source: number, power: string, targeting: 'position' | 'object', radius: number, cursor?: string, invalidCursor?: string, radiusCursorType?: string): void {
+    this.cancelModes();
+    this.powerTargeting = { source, power, targeting, radius, cursor, invalidCursor, radiusCursorType };
     this.onChange();
   }
 
@@ -482,7 +604,7 @@ export class InputController {
    */
   cursorName(): string {
     // InGameUI::placeBuildAvailable: MOUSEMODE_BUILD_PLACE shows Mouse::CROSS (the "Target" cursor).
-    if (this.placement) return 'Target';
+    if (this.placement || this.beaconArmed) return 'Target';
     const hover = this.hoverId !== undefined ? this.game.get(this.hoverId) : undefined;
     if (this.powerTargeting) {
       const armed = this.powerTargeting;
@@ -490,6 +612,12 @@ export class InputController {
       return (valid ? armed.cursor : armed.invalidCursor) ?? (valid ? 'Target' : 'GenericInvalid');
     }
     if (this.rallyArmed !== undefined) return 'SetRallyPoint';
+    if (this.guardTargeting) return 'Target';
+    if (this.commandTargeting?.t === 'combatDrop') {
+      const armed = this.commandTargeting;
+      const valid = armed.ids.some((id) => { const c = this.game.get(id); return c && this.game.canCombatDrop(c, hover?.template.isStructure ? hover : undefined); });
+      return (valid ? armed.cursor : armed.invalidCursor) ?? (valid ? 'EnterAggressive' : 'GenericInvalid');
+    }
     if (this.commandTargeting?.t === 'fireWeapon') {
       const armed = this.commandTargeting;
       const valid = armed.targeting === 'position' || hover !== undefined;
@@ -505,19 +633,22 @@ export class InputController {
     }
     if (this.attackMoveArmed) return 'AttackMove';
     const mine = this.selected().filter((o) => o.owner === this.you);
+    if (this.forceFireHeld && mine.length) {
+      return mine.some((o) => this.game.commandedBy(o).some((u) => this.game.forceFireSlot(u, hover) !== undefined)) ? (hover ? 'ForceAttackObj' : 'ForceAttackGround') : 'GenericInvalid';
+    }
     const units = mine.filter((o) => o.template.locomotor);
     if (hover) {
-      if (hover.owner >= 0 && hover.owner !== this.you && units.some((o) => this.game.canInfiltrate(o, hover))) return 'EnterAggressive';
-      if (hover.owner >= 0 && hover.owner !== this.you && mine.length) {
+      if (units.some((o) => this.game.appearsEnemy(o, hover) && this.game.canInfiltrate(o, hover))) return 'EnterAggressive';
+      if (mine.some((o) => this.game.appearsEnemy(o, hover))) {
         const armed = mine.filter((o) => o.template.locomotor || o.template.kindOf.has('SPAWNS_ARE_THE_WEAPONS'));
         return armed.some((o) => this.game.commandedBy(o).some((u) => this.game.weaponFor(u, hover))) ? 'AttackObj' : 'GenericInvalid';
       }
-      if (units.some((o) => this.game.canPilotBoard(o, hover))) return 'EnterFriendly';
+      if (units.some((o) => (this.game.canCrewVehicle(o, hover) || this.game.canPilotBoard(o, hover)))) return 'EnterFriendly';
       if (hover.template.container && units.some((o) => this.game.canEnter(o, hover))) return hover.template.container.kind === 'heal' ? 'GetHealed' : 'EnterFriendly';
       if (hover.template.repairDock && units.some((o) => this.game.canGetRepairedAt(o, hover))) return 'GetRepaired';
       if (hover.template.supplyBoxes > 0 && units.some((o) => o.template.gatherer)) return 'Dock';
       if (hover.owner === this.you && hover.built < 1 && units.some((o) => o.template.isDozer)) return 'ResumeConstruction';
-      if (hover.owner === this.you && hover.template.isStructure && hover.health < hover.maxHealth && units.some((o) => o.template.repairRate > 0)) {
+      if (units.some((o) => this.game.canRepair(o, hover))) {
         return 'DoRepair';
       }
       if (hover.owner === this.you || !mine.length) return 'Select';
@@ -535,6 +666,18 @@ export class InputController {
   }
 
   /** Arms a FIRE_WEAPON button that needs a ground point or an object. */
+  armBeacon(): void {
+    this.cancelModes();
+    this.beaconArmed = true;
+    this.onChange();
+  }
+
+  armCombatDrop(ids: number[], cursor?: string, invalidCursor?: string): void {
+    this.cancelModes();
+    this.commandTargeting = { t: 'combatDrop', ids, cursor, invalidCursor };
+    this.onChange();
+  }
+
   armFireWeapon(ids: number[], slot: number, targeting: 'position' | 'object', cursor?: string, invalidCursor?: string): void {
     this.cancelModes();
     this.commandTargeting = { t: 'fireWeapon', ids, slot, targeting, cursor, invalidCursor };
@@ -549,7 +692,9 @@ export class InputController {
   }
 
   cancelModes(): void {
+    this.guardTargeting = undefined;
     this.commandTargeting = undefined;
+    this.beaconArmed = false;
     this.attackMoveArmed = false;
     this.rallyArmed = undefined;
     this.powerTargeting = undefined;
@@ -561,10 +706,10 @@ export class InputController {
 
   // --- Building placement ------------------------------------------------------------------
 
-  beginPlacement(dozer: GameObject, template: ThingTemplate): void {
+  beginPlacement(dozer: GameObject, template: ThingTemplate, power?: string): void {
     this.cancelModes();
     // InGameUI::placeBuildAvailable: the icon starts at the template's PlacementViewAngle.
-    this.placement = { dozer: dozer.id, template, angle: template.placementViewAngle, anchor: undefined, valid: false, x: 0, y: 0 };
+    this.placement = { power, dozer: dozer.id, template, angle: template.placementViewAngle, anchor: undefined, valid: false, x: 0, y: 0 };
     this.world.showPlacementGhost(template, dozer.owner);
     this.onChange();
   }
@@ -596,7 +741,7 @@ export class InputController {
   private refreshGhost(): void {
     const p = this.placement!;
     const dozer = this.game.get(p.dozer);
-    const check = this.game.placementCheck(p.template, p.x, p.y, p.angle, dozer);
+    const check = this.game.placementCheck(p.template, p.x, p.y, p.angle, dozer, (o) => this.world.isShown(o.id));
     p.valid = check.code === 'OK';
     this.world.poseGhost(p.x, p.y, p.angle, p.valid, check.blockers);
   }
@@ -607,7 +752,8 @@ export class InputController {
     if (!p.valid) {
       return;
     }
-    this.onCommand({ t: 'build', id: p.dozer, template: p.template.name, x: p.x, y: p.y, angle: p.angle });
+    if (p.power) this.onCommand({ t: 'powerConstruct', id: p.dozer, power: p.power, x: p.x, y: p.y, angle: p.angle });
+    else this.onCommand({ t: 'build', id: p.dozer, template: p.template.name, x: p.x, y: p.y, angle: p.angle });
     if (!keep) {
       this.cancelModes();
     }

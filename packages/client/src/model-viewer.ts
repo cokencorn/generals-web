@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { fetchGameFile } from './data.ts';
+import { W3D_SYNC_TIME } from './w3d/materials.ts';
 import { W3DAssetManager, findBone, setTeamColor } from './w3d/index.ts';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -159,6 +160,7 @@ renderer.setAnimationLoop((time) => {
   for (const m of loaded) {
     m.mixer?.update(dt);
   }
+  W3D_SYNC_TIME.value += dt * 1000;
   controls.update();
   renderer.render(scene, camera);
 });

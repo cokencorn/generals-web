@@ -74,6 +74,35 @@ export class Overlay {
       if (!pos || !this.world.isShown(o.id)) {
         continue;
       }
+      if (o.rappel) {
+        const helicopter = this.world.positionOf(o.rappel.source);
+        if (helicopter) {
+          const top = this.toScreen(new THREE.Vector3(pos.x, pos.y, helicopter.z));
+          const bottom = this.toScreen(new THREE.Vector3(pos.x, pos.y, pos.z + 3));
+          if (top.visible && bottom.visible) {
+            ctx.strokeStyle = '#161616';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(top.x, top.y);
+            ctx.lineTo(bottom.x, bottom.y);
+            ctx.stroke();
+          }
+        }
+      }
+      if (o.owner === this.you && selection.has(o.id) && o.waypoints?.length && o.order.kind === 'move') {
+        ctx.strokeStyle = 'rgba(80,255,80,0.75)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        const start = this.toScreen(pos);
+        ctx.moveTo(start.x, start.y);
+        for (const wp of [o.order, ...o.waypoints]) {
+          const at = this.toScreen(new THREE.Vector3(wp.x, wp.y, terrainHeight(this.game.map, wp.x, wp.y) + 2));
+          ctx.lineTo(at.x, at.y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
       const g = o.template.geometry;
       const height = g.height || g.major;
       if (o.built < 1 && o.template.isStructure) {
@@ -98,19 +127,20 @@ export class Overlay {
         this.drawContained(o, left, at.y);
       }
     }
-    const armed = this.input.powerTargeting;
-    const cursor = this.input.cursorGround;
-    if (armed && cursor) {
-      const c = this.toScreen(cursor);
-      const e = this.toScreen(new THREE.Vector3(cursor.x + armed.radius, cursor.y, cursor.z));
-      const rx = Math.max(10, Math.abs(e.x - c.x));
-      ctx.strokeStyle = 'rgba(255,190,60,0.9)';
-      ctx.fillStyle = 'rgba(255,160,40,0.12)';
+    for (const [slot, beacon] of this.input.beacons) {
+      const at = this.toScreen(new THREE.Vector3(beacon.x, beacon.y, terrainHeight(this.game.map, beacon.x, beacon.y) + 12));
+      if (!at.visible) continue;
+      ctx.strokeStyle = `#${(this.game.players[slot]?.color ?? 0xffffff).toString(16).padStart(6, '0')}`;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.ellipse(c.x, c.y, rx, rx * 0.55, 0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(at.x, at.y);
+      ctx.lineTo(at.x, at.y - 35);
+      ctx.lineTo(at.x + 18, at.y - 28);
+      ctx.lineTo(at.x, at.y - 21);
       ctx.stroke();
+      ctx.font = '12px Arial';
+      ctx.fillStyle = 'white';
+      ctx.fillText(this.game.players[slot]?.name ?? '', at.x + 5, at.y - 39);
     }
     const r = this.input.dragRect;
     if (r && (Math.abs(r.x1 - r.x0) > 6 || Math.abs(r.y1 - r.y0) > 6)) {
@@ -134,7 +164,7 @@ export class Overlay {
     const ratio = Math.min(1, o.health / o.maxHealth);
     let inner: string;
     let outline: string;
-    if (o.built < 1 || o.disabledUntil > this.game.frame) {
+    if (o.built < 1 || this.game.isDisabled(o)) {
       inner = `rgb(0,${Math.round(ratio * 255)},255)`;
       outline = `rgb(0,${Math.round(ratio * 128)},128)`;
     } else {

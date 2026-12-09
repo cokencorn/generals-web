@@ -62,6 +62,10 @@ export interface AudioSettingsInfo {
   globalMinRange: number;
   globalMaxRange: number;
   microphoneHeight: number;
+  microphoneMaxFraction: number;
+  zoomMinDistance: number;
+  zoomMaxDistance: number;
+  zoomVolumeAmount: number;
   fadeMs: number;
 }
 
@@ -200,6 +204,10 @@ export class AudioData {
         globalMinRange: b.num('GlobalMinRange', 5000),
         globalMaxRange: b.num('GlobalMaxRange', 500000),
         microphoneHeight: b.num('MicrophoneDesiredHeightAboveTerrain', 50),
+        microphoneMaxFraction: percent(b.get('MicrophoneMaxPercentageBetweenGroundAndCamera'), 0.333),
+        zoomMinDistance: b.num('ZoomMinDistance', 130),
+        zoomMaxDistance: b.num('ZoomMaxDistance', 425),
+        zoomVolumeAmount: percent(b.get('ZoomSoundVolumePercentageAmount'), 0.2),
         fadeMs: b.num('TimeToFadeAudio', 2000),
       };
     }

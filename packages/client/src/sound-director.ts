@@ -3,11 +3,13 @@ import type { Game, GameObject, SimEvent } from '@gw/sim/game.ts';
 import type { ThingTemplate } from '@gw/sim/templates.ts';
 import type { AudioSystem } from './audio/index.ts';
 import type { AudioHandle } from './audio/sound.ts';
+import { cameraAudioListener } from './audio/listener.ts';
+import { AC, ST } from './audio/data.ts';
 
 /**
  * Connects game events to the audio system: unit voices (select/move/attack/create),
  * weapon and death sounds, EVA announcements and music. World sounds inside the fog of
- * war are not played, so sound never reveals what the player can't see.
+ * war follow their original SHROUDED, GLOBAL and priority flags.
  */
 export class SoundDirector {
   private readonly audio: AudioSystem;
@@ -25,7 +27,9 @@ export class SoundDirector {
   private readonly fireLoops = new Map<number, { handle: AudioHandle; until: number }>();
   /** RailroadBehavior RunningSound loops, keyed by locomotive. */
   private readonly trainLoops = new Map<number, AudioHandle>();
-  /** Drawable ambient sounds (SoundAmbient) of aircraft, keyed by aircraft. */
+  /** Burning-tree loops, keyed by tree. */
+  private readonly burningLoops = new Map<number, AudioHandle>();
+  private readonly ambientPlayed = new Set<number>();
   private readonly ambientLoops = new Map<number, AudioHandle>();
   /** When an aircraft's ambient sound last failed to start (voice limit), to retry later. */
   private readonly ambientRetry = new Map<number, number>();
@@ -62,6 +66,20 @@ export class SoundDirector {
     return { x: o.x, y: o.y, z: o.z };
   }
 
+  /** SoundManager::canPlayNow: global and critical audio bypass shroud culling. */
+  private canHear(event: string | undefined, x: number, y: number, owner?: number): boolean {
+    if (!event) return false;
+    const info = this.audio.definitions.sound(event);
+    // AudioManager::shouldPlayLocally: audience flags have ordered precedence.
+    if (info && owner !== undefined && !(info.type & ST.EVERYONE)) {
+      if (info.type & ST.PLAYER) { if (owner !== this.you) return false; }
+      else if (info.type & ST.ALLIES) { if (owner === this.you || !this.game.allied(owner, this.you)) return false; }
+      else if (info.type & ST.ENEMIES) { if (owner < 0 || this.game.allied(owner, this.you)) return false; }
+    }
+    const shrouded = info && (info.type & ST.WORLD) && (info.type & ST.SHROUDED) && !(info.type & ST.GLOBAL) && info.priority !== 4;
+    return !shrouded || this.seen(x, y);
+  }
+
   /** Selection changed: the lead unit acknowledges. */
   selected(objects: GameObject[]): void {
     const lead = objects.find((o) => o.owner === this.you && o.template.isUnit) ?? objects.find((o) => o.owner === this.you);
@@ -77,7 +95,7 @@ export class SoundDirector {
     if (!lead) {
       return;
     }
-    const key = cmd.t === 'attack' || (cmd.t === 'move' && cmd.attackMove) ? 'VoiceAttack' : cmd.t === 'move' || cmd.t === 'gather' || cmd.t === 'enter' ? 'VoiceMove' : undefined;
+    const key = cmd.t === 'enter' ? 'VoiceEnter' : cmd.t === 'evacuate' ? 'VoiceUnload' : cmd.t === 'guard' ? 'VoiceGuard' : cmd.t === 'attack' || cmd.t === 'fireWeapon' || (cmd.t === 'move' && cmd.attackMove) ? 'VoiceAttack' : cmd.t === 'move' || cmd.t === 'waypoint' || cmd.t === 'combatDrop' || cmd.t === 'gather' ? 'VoiceMove' : undefined;
     if (key) {
       this.audio.play(this.voice(lead.template, key) ?? this.voice(lead.template, 'VoiceMove'), undefined, { owner: lead.id });
     }
@@ -89,7 +107,7 @@ export class SoundDirector {
       switch (e.t) {
         case 'fire': {
           const shooter = this.game.get(e.id);
-          if (shooter && this.seen(shooter.x, shooter.y)) {
+          if (shooter && this.canHear(e.weapon.fireSound, shooter.x, shooter.y, shooter.owner)) {
             const loopMs = e.weapon.fireSoundLoop;
             if (loopMs > 0) {
               // Re-add the loop only when it has stopped; each shot extends it.
@@ -106,32 +124,33 @@ export class SoundDirector {
           }
           break;
         }
-        case 'sound':
-          this.audio.play(e.event, e);
+        case 'sound': {
+          if (this.canHear(e.event, e.x, e.y, e.owner)) this.audio.play(e.event, e);
           break;
+        }
         case 'jetSound':
           this.jetSound(e);
           break;
         case 'ejected': {
           // EjectPilotDie::ejectPilot: VoiceEject (owner's) and SoundEject at the wreck.
-          if (this.seen(e.x, e.y)) {
-            if (e.owner === this.you) this.audio.play(this.voice(e.template, 'VoiceEject'), e);
-            this.audio.play(this.voice(e.template, 'SoundEject'), e);
-          }
+          const voice = this.voice(e.template, 'VoiceEject');
+          const sound = this.voice(e.template, 'SoundEject');
+          if (this.canHear(voice, e.x, e.y, e.owner)) this.audio.play(voice, e);
+          if (this.canHear(sound, e.x, e.y)) this.audio.play(sound, e);
           break;
         }
         case 'crate': {
           const by = this.game.get(e.by);
-          if (by && this.seen(e.x, e.y)) {
+          if (by) {
             const key = e.money ? 'CrateMoney' : 'CrateSalvage';
-            this.audio.play(this.audio.definitions.misc(key), e);
+            const sound = this.audio.definitions.misc(key);
+            if (this.canHear(sound, e.x, e.y, by.owner)) this.audio.play(sound, e);
           }
           break;
         }
         case 'death': {
-          if (this.seen(e.x, e.y)) {
-            this.audio.play(e.template.block.get('SoundDie')?.trim(), e);
-          }
+          const sound = e.template.block.get('SoundDie')?.trim();
+          if (this.canHear(sound, e.x, e.y, e.owner)) this.audio.play(sound, e);
           if (e.owner === this.you && (e.template.isUnit || e.template.isStructure)) {
             this.audio.eva(e.template.isStructure ? 'BuildingLost' : 'UnitLost', this.side);
           }
@@ -155,7 +174,11 @@ export class SoundDirector {
         }
         case 'upgraded': {
           if (this.game.get(e.id)?.owner === this.you) {
-            this.audio.eva('UpgradeComplete', this.side);
+            const upgrade = this.game.templates.rules.get('Upgrade', e.upgrade);
+            const research = upgrade?.get('ResearchSound')?.trim();
+            if (research && this.audio.definitions.sound(research)) this.audio.play(research, undefined, { owner: e.id });
+            else this.audio.eva('UpgradeComplete', this.side);
+            this.audio.play(upgrade?.get('UnitSpecificSound')?.trim(), undefined, { owner: e.id });
           }
           break;
         }
@@ -170,9 +193,11 @@ export class SoundDirector {
           break;
         case 'power': {
           const p = this.game.templates.rules.get('SpecialPower', e.power);
-          this.audio.play(p?.get('InitiateSound')?.trim());
-          if (this.seen(e.x, e.y)) {
-            this.audio.play(p?.get('InitiateAtLocationSound')?.trim(), { x: e.x, y: e.y, z: 0 });
+          const initiate = p?.get('InitiateSound')?.trim();
+          if (this.canHear(initiate, e.source.x, e.source.y, e.slot)) this.audio.play(initiate, e.source);
+          const atLocation = p?.get('InitiateAtLocationSound')?.trim();
+          if (this.canHear(atLocation, e.x, e.y, e.slot)) {
+            this.audio.play(atLocation, { x: e.x, y: e.y, z: 0 });
           }
           break;
         }
@@ -200,8 +225,10 @@ export class SoundDirector {
     }
     for (const id of active) {
       const site = this.game.get(id);
-      if (!site || this.constructionLoops.has(id) || !this.seen(site.x, site.y)) continue;
-      const handle = this.audio.play(this.voice(site.template, 'UnderConstruction'), this.at(site));
+      if (!site || this.constructionLoops.has(id)) continue;
+      const sound = this.voice(site.template, 'UnderConstruction');
+      if (!this.canHear(sound, site.x, site.y, site.owner)) continue;
+      const handle = this.audio.play(sound, this.at(site));
       if (handle) this.constructionLoops.set(id, handle);
     }
   }
@@ -223,7 +250,9 @@ export class SoundDirector {
     for (const o of this.game.objects) {
       const r = o.rail;
       if (!r?.isLocomotive || !r.track || r.state !== 'ACCELERATE' || this.trainLoops.has(o.id)) continue;
-      const handle = this.audio.play(o.template.railroad?.runningSound, this.at(o));
+      const sound = o.template.railroad?.runningSound;
+      if (!this.canHear(sound, o.x, o.y, o.owner)) continue;
+      const handle = this.audio.play(sound, this.at(o));
       if (handle) this.trainLoops.set(o.id, handle);
     }
   }
@@ -245,42 +274,57 @@ export class SoundDirector {
       if (o.owner === this.you) this.audio.play(this.voice(o.template, 'VoiceLowFuel'), undefined, { owner: o.id });
       return;
     }
-    if (!this.seen(e.x, e.y)) return;
+    const sound = e.sound === 'wheelScreech' ? this.audio.definitions.misc('AircraftWheelScreech') : this.voice(o.template, 'Afterburner');
+    if (!this.canHear(sound, e.x, e.y, o.owner)) return;
     if (e.sound === 'wheelScreech') {
-      this.audio.play(this.audio.definitions.misc('AircraftWheelScreech'), e);
+      this.audio.play(sound, e);
       return;
     }
     this.afterburners.get(e.id)?.stop();
-    const handle = this.audio.play(this.voice(o.template, 'Afterburner'), e);
+    const handle = this.audio.play(sound, e);
     if (handle) this.afterburners.set(e.id, handle);
     else this.afterburners.delete(e.id);
   }
 
   /**
-   * Drawable ambient sound of aircraft (SoundAmbient, e.g. RaptorAmbientLoop): it plays from
+   * Drawable ambient sounds (units, fields and projectile whistles): play from
    * creation, except that JetAIUpdate::update turns a runway jet's off while it stands still
    * parked or reloading (m_enginesOn); helipad aircraft keep theirs running. It follows the
-   * aircraft, stops when it dies (SoundAmbientRubble) and isn't started inside the fog.
+   * aircraft. The nuclear silo runs DoorOpenIdleAudio only while open. Sound stops when it dies; original event flags determine whether fog suppresses it.
    */
   private updateAmbientLoops(): void {
     const wanted = new Set<number>();
-    for (const o of this.game.objects) {
-      if (o.dead || o.containedIn || !o.template.kindOf.has('AIRCRAFT')) continue;
-      if (o.jet && !o.jet.enginesOn) continue;
-      const loop = this.ambientLoops.get(o.id);
-      if (!loop && !this.seen(o.x, o.y)) continue;
-      const event = o.template.block.get('SoundAmbient')?.trim();
+    const sources = [
+      ...this.game.objects.filter((o) => !o.dead && !o.containedIn && (!o.jet || o.jet.enginesOn) && (!o.template.missileLauncher || o.siloState === 'open')),
+      ...this.game.projectiles.map((p) => ({ ...p, id: -p.id })),
+    ];
+    for (const o of sources) {
+      const event = o.template.missileLauncher
+        ? o.template.block.modules('MissileLauncherBuildingUpdate')[0]?.get('DoorOpenIdleAudio')?.trim()
+        : o.template.block.get('SoundAmbient')?.trim();
       if (!event || event === 'NoSound') continue;
       wanted.add(o.id);
-      if (loop) {
+      const loop = this.ambientLoops.get(o.id);
+      if (!this.canHear(event, o.x, o.y, o.owner)) {
+        loop?.stop();
+        this.ambientLoops.delete(o.id);
+        continue;
+      }
+      if (loop?.playing) {
         loop.setPosition(o.x, o.y, o.z);
         continue;
       }
+      const info = this.audio.definitions.sound(event);
+      const permanent = info && (info.control & AC.LOOP) !== 0 && info.loopCount === 0;
+      if (this.ambientPlayed.has(o.id) && !permanent) continue;
       if (this.clock - (this.ambientRetry.get(o.id) ?? -1e9) < 1) continue;
       const handle = this.audio.play(event, this.at(o));
-      if (handle) this.ambientLoops.set(o.id, handle);
-      else this.ambientRetry.set(o.id, this.clock);
+      if (handle) {
+        this.ambientLoops.set(o.id, handle);
+        this.ambientPlayed.add(o.id);
+      } else this.ambientRetry.set(o.id, this.clock);
     }
+    for (const id of this.ambientPlayed) if (!wanted.has(id)) this.ambientPlayed.delete(id);
     for (const [id, handle] of this.ambientLoops) {
       if (!wanted.has(id) || !handle.playing) {
         handle.stop();
@@ -300,15 +344,36 @@ export class SoundDirector {
   }
 
   /** FXList Sound nodes (explosions etc.), already positioned by the FX engine. */
-  fxSound(name: string, position: { x: number; y: number; z: number }): void {
-    if (this.seen(position.x, position.y)) {
+  fxSound(name: string, position: { x: number; y: number; z: number }, owner?: number): void {
+    const info = this.audio.definitions.sound(name);
+    const audienceOwner = owner ?? (info && (info.type & ST.UI) ? undefined : -1);
+    if (this.canHear(name, position.x, position.y, audienceOwner)) {
       this.audio.play(name, position);
     }
   }
 
-  update(dt: number, listener: { x: number; y: number; z: number; yaw: number }): void {
+  private updateBurningLoops(): void {
+    for (const [id, handle] of this.burningLoops) {
+      const o = this.game.get(id);
+      const name = o?.template.block.modules('FlammableUpdate')[0]?.get('BurningSoundName');
+      if (!o || o.dead || o.flame !== 1 || !handle.playing || !this.canHear(name, o.x, o.y, o.owner)) {
+        handle.stop();
+        this.burningLoops.delete(id);
+      }
+    }
+    for (const o of this.game.objects) {
+      if (o.dead || o.flame !== 1 || this.burningLoops.has(o.id)) continue;
+      const name = o.template.block.modules('FlammableUpdate')[0]?.get('BurningSoundName');
+      if (!this.canHear(name, o.x, o.y, o.owner)) continue;
+      const handle = this.audio.play(name, this.at(o));
+      if (handle) this.burningLoops.set(o.id, handle);
+    }
+  }
+
+  update(dt: number, listener: { x: number; y: number; z: number; yaw: number }, camera?: { x: number; y: number; z: number }): void {
     this.clock += dt;
-    this.audio.setListener(listener.x, listener.y, listener.z, listener.yaw);
+    const microphone = camera ? cameraAudioListener(listener, camera, this.audio.definitions.settings) : { ...listener, zoomVolume: 1 };
+    this.audio.setListener(microphone.x, microphone.y, microphone.z, listener.yaw, microphone.zoomVolume);
     this.audio.update(dt);
     const me = this.game.players[this.you];
     if (me) {
@@ -321,6 +386,7 @@ export class SoundDirector {
     this.updateConstructionLoops();
     this.updateTrainLoops();
     this.updateAmbientLoops();
+    this.updateBurningLoops();
     for (const [id, loop] of this.fireLoops) {
       const o = this.game.get(id);
       if (!o || o.dead || this.clock >= loop.until || !loop.handle.playing) {

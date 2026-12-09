@@ -12,7 +12,7 @@ import { AudioFiles, type FetchFile } from './files.ts';
 import { EvaQueue } from './eva.ts';
 import { fetchAsset } from '../data.ts';
 import { MusicPlayer } from './music.ts';
-import { PlayingSound, type AudioHandle, type Listener, type SoundHost, type Vec3 } from './sound.ts';
+import { audioDistance, PlayingSound, type AudioHandle, type Listener, type SoundHost, type Vec3 } from './sound.ts';
 
 export type { AudioHandle } from './sound.ts';
 
@@ -108,16 +108,17 @@ export class AudioSystem {
     }
   }
 
-  /** Listener = camera look-at point on the ground and camera yaw (radians, Z-up world, game units). */
-  setListener(x: number, y: number, z: number, yaw: number): void {
+  /** Listener = calculated microphone position and camera yaw (radians, Z-up world, game units). */
+  setListener(x: number, y: number, z: number, yaw: number, zoomVolume = 1): void {
     const l = this.listener;
-    if (l.x === x && l.y === y && l.z === z && l.yaw === yaw) {
+    if (l.x === x && l.y === y && l.z === z && l.yaw === yaw && l.zoomVolume === zoomVolume) {
       return;
     }
     l.x = x;
     l.y = y;
     l.z = z;
     l.yaw = yaw;
+    l.zoomVolume = zoomVolume;
     for (const s of this.active) {
       if (s.positional) {
         s.markListenerMoved();
@@ -292,7 +293,7 @@ export class AudioSystem {
     // Out-of-range one-shots are culled (their effective volume is 0).
     if (positional && !isLoop && (info.type & ST.GLOBAL) === 0) {
       const l = this.listener;
-      const d = Math.hypot(at.x - l.x, at.y - l.y, at.z - (l.z + this.data.settings.microphoneHeight));
+      const d = audioDistance(at, l);
       if (d >= info.maxRange) {
         return undefined;
       }

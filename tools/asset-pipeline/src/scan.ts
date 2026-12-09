@@ -75,6 +75,7 @@ const queue: Definition[] = [
   ...FACTIONS.map((name) => registry.get('PlayerTemplate')?.get(name)),
   ...mapObjectSeeds(),
   registry.get('GameData')?.get(''),
+  registry.get('InGameUI')?.get(''),
   ...(registry.get('MultiplayerStartingMoneyChoice')?.values() ?? []),
 ].filter((d): d is Definition => d !== undefined);
 while (queue.length > 0) {

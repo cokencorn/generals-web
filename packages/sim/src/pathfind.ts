@@ -147,6 +147,13 @@ export class PathGrid {
     return cell < 0 || this.cliff[cell] !== 0 || this.occupied[cell] !== 0;
   }
 
+  /** Group routes reserve the original six-cell corridor instead of a point path. */
+  private blockedForDiameter(cell: number, diameter: number): boolean {
+    if (diameter <= 1) return this.isBlocked(cell);
+    if (cell < 0) return true;
+    return !this.eachFootprint(cell, Math.floor(diameter / 2), diameter % 2 === 1, (c) => !this.isBlocked(c));
+  }
+
   isBridge(cell: number): boolean {
     return cell >= 0 && this.bridge[cell] !== 0;
   }
@@ -424,12 +431,12 @@ export class PathGrid {
   }
 
   /** Straight walk check between two points over passable cells (supercover sampling). */
-  lineClear(ax: number, ay: number, bx: number, by: number): boolean {
+  lineClear(ax: number, ay: number, bx: number, by: number, diameter = 1): boolean {
     const dx = bx - ax;
     const dy = by - ay;
     const steps = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / (CELL / 3));
     for (let s = 1; s <= steps; s++) {
-      if (this.blockedAt(ax + (dx * s) / steps, ay + (dy * s) / steps)) {
+      if (this.blockedForDiameter(this.cellOf(ax + (dx * s) / steps, ay + (dy * s) / steps), diameter)) {
         return false;
       }
     }
@@ -440,25 +447,36 @@ export class PathGrid {
    * A* from (sx, sy) to (tx, ty). Returns smoothed world waypoints (excluding the start),
    * or an empty list when unreachable. The goal snaps to the nearest open cell.
    */
-  findPath(sx: number, sy: number, tx: number, ty: number, maxExpansions = 40000, unit?: PathUnit): Point[] {
+  findPath(sx: number, sy: number, tx: number, ty: number, maxExpansions = 40000, unit?: PathUnit, diameter = 1): Point[] {
+    const blocked = (cell: number): boolean => this.blockedForDiameter(cell, diameter);
+    const nearest = (cell: number, radius = 40): number => {
+      if (!blocked(cell)) return cell;
+      const point = this.centerOf(cell);
+      for (let r = 1; r <= radius; r++) for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) {
+        if (Math.max(Math.abs(i), Math.abs(j)) !== r) continue;
+        const candidate = this.cellOf(point.x + i * CELL, point.y + j * CELL);
+        if (!blocked(candidate)) return candidate;
+      }
+      return -1;
+    };
     let start = this.cellOf(sx, sy);
     if (start < 0) {
       return [];
     }
-    if (this.isBlocked(start)) {
-      start = this.nearestOpen(start, 6);
+    if (blocked(start)) {
+      start = diameter === 1 ? this.nearestOpen(start, 6) : nearest(start, 6);
       if (start < 0) {
         return [];
       }
     }
-    const goal = this.nearestOpen(this.cellOf(tx, ty));
+    const goal = diameter === 1 ? this.nearestOpen(this.cellOf(tx, ty)) : nearest(this.cellOf(tx, ty));
     if (goal < 0) {
       return [];
     }
     if (goal === start) {
       return [{ x: tx, y: ty }];
     }
-    if ((unit ? this.lineClearFor(sx, sy, tx, ty, unit) : this.lineClear(sx, sy, tx, ty)) && !this.blockedAt(tx, ty)) {
+    if ((unit ? this.lineClearFor(sx, sy, tx, ty, unit) : this.lineClear(sx, sy, tx, ty, diameter)) && !blocked(this.cellOf(tx, ty))) {
       return [{ x: tx, y: ty }];
     }
     const si = start % this.width;
@@ -511,11 +529,11 @@ export class PathGrid {
           continue;
         }
         const next = nj * w + ni;
-        if (this.isBlocked(next) || this.closed[next] === id) {
+        if (blocked(next) || this.closed[next] === id) {
           continue;
         }
         // No corner cutting past blocked cells.
-        if (di !== 0 && dj !== 0 && (this.isBlocked(cj * w + ni) || this.isBlocked(nj * w + ci))) {
+        if (di !== 0 && dj !== 0 && (blocked(cj * w + ni) || blocked(nj * w + ci))) {
           continue;
         }
         let g = this.gScore[current]! + (di !== 0 && dj !== 0 ? Math.SQRT2 : 1);
@@ -547,18 +565,18 @@ export class PathGrid {
     }
     cells.reverse();
     const points = cells.map((c) => this.centerOf(c));
-    if (found && !this.blockedAt(tx, ty)) {
+    if (found && !blocked(this.cellOf(tx, ty))) {
       points[points.length - 1] = { x: tx, y: ty };
     }
-    return this.smooth({ x: sx, y: sy }, points, unit);
+    return this.smooth({ x: sx, y: sy }, points, unit, diameter);
   }
 
   /** Drops waypoints that can be skipped with a clear straight line. */
-  private smooth(start: Point, points: Point[], unit?: PathUnit): Point[] {
+  private smooth(start: Point, points: Point[], unit?: PathUnit, diameter = 1): Point[] {
     const out: Point[] = [];
     let anchor = start;
     let i = 0;
-    const clear = (a: Point, b: Point): boolean => (unit ? this.lineClearFor(a.x, a.y, b.x, b.y, unit) : this.lineClear(a.x, a.y, b.x, b.y));
+    const clear = (a: Point, b: Point): boolean => (unit ? this.lineClearFor(a.x, a.y, b.x, b.y, unit) : this.lineClear(a.x, a.y, b.x, b.y, diameter));
     while (i < points.length) {
       let j = points.length - 1;
       while (j > i && !clear(anchor, points[j]!)) {

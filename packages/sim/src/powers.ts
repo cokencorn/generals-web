@@ -1,6 +1,6 @@
 import { RuleBlock, parseCoord } from './rules.ts';
 import { dcos, dist, dsin } from './dmath.ts';
-import { SIM_HZ, isLogicSpawn, msToFrames, slotIndex, type SpecialPowerTemplate, type ThingTemplate } from './templates.ts';
+import { ENGINE_FRAMES_PER_TICK, SIM_HZ, isLogicSpawn, msToFrames, slotIndex, type SpecialPowerTemplate, type ThingTemplate } from './templates.ts';
 import type { Game, GameObject } from './game.ts';
 
 interface Delivery {
@@ -72,16 +72,22 @@ export class Powers {
     const k = this.key(o, p);
     let ready = map.get(k);
     if (ready === undefined) {
-      // General's powers and unit abilities are usable at once; superweapons charge up first.
-      const immediate = p.shortcut || o.template.abilities.some((ab) => ab.power === p.name);
+      // ShortcutPower controls sidebar presentation, not readiness: superweapons also use it.
+      // General's shared powers and unit abilities are usable at once; superweapons charge first.
+      const immediate = !o.template.kindOf.has('FS_SUPERWEAPON') && (p.shared || o.template.abilities.some((ab) => ab.power === p.name));
       ready = this.game.frame + (immediate ? 0 : p.reloadFrames);
       map.set(k, ready);
     }
     return ready;
   }
 
+  /** Read-only view for public UI timers; rendering must never create simulation timers. */
+  peekReadyFrame(o: GameObject, p: SpecialPowerTemplate): number | undefined {
+    return (p.shared ? this.sharedReady : this.sourceReady).get(this.key(o, p));
+  }
+
   /** Whether this object offers the power to its owner right now (ignoring cooldown). */
-  available(o: GameObject, powerName: string): boolean {
+  available(o: GameObject, powerName: string, ignoreDisabled = false): boolean {
     const p = this.game.templates.specialPower(powerName);
     const player = this.game.players[o.owner];
     if (!p || !player || o.built < 1 || o.dead) {
@@ -90,7 +96,7 @@ export class Powers {
     if (p.requiredScience && !player.sciences.has(p.requiredScience)) {
       return false;
     }
-    if (o.disabledUntil > this.game.frame) {
+    if (!ignoreDisabled && this.game.isDisabled(o)) {
       return false;
     }
     const ability = o.template.abilities.find((a) => a.power === powerName);
@@ -109,11 +115,24 @@ export class Powers {
   }
 
   /** Starts the recharge of a unit ability at the moment it actually triggers. */
-  markTriggered(o: GameObject, powerName: string): void {
+  markTriggered(o: GameObject, powerName: string, x = o.x, y = o.y): void {
     const p = this.game.templates.specialPower(powerName);
     if (p) {
+      this.createView(o, p, x, y);
+      this.game.events.push({ t: 'power', slot: o.owner, power: powerName, x, y, source: { x: o.x, y: o.y, z: o.z } });
       (p.shared ? this.sharedReady : this.sourceReady).set(this.key(o, p), this.game.frame + p.reloadFrames);
     }
+  }
+
+  /** SpecialPowerModule::createViewObject: temporary sight at the executed power's target. */
+  private createView(o: GameObject, p: SpecialPowerTemplate, x: number, y: number): void {
+    if (!p.viewRange || !p.viewFrames) return;
+    const name = this.game.templates.rules.get('GameData', '')?.get('SpecialPowerViewObject')?.trim();
+    const template = name ? this.game.templates.thing(name) : undefined;
+    if (!template) return;
+    const view = this.game.spawnFromPower(template, o.owner, x, y);
+    view.shroudRange = p.viewRange;
+    view.dieAt = this.game.frame + p.viewFrames;
   }
 
   static readonly SUPPORTED = new Set(['OCLSpecialPower', 'CashHackSpecialPower', 'ParticleUplinkCannonUpdate', 'SpecialAbility', 'CleanupAreaPower', 'SpectreGunshipDeploymentUpdate']);
@@ -131,14 +150,14 @@ export class Powers {
   registerSources(): void {
     for (const o of this.game.objects) {
       for (const m of o.template.powerModules) {
-        if (this.available(o, m.power)) {
+        if (this.available(o, m.power, true)) {
           this.readyFrame(o, this.game.templates.specialPower(m.power)!);
         }
       }
     }
   }
 
-  execute(slot: number, sourceId: number, powerName: string, x: number, y: number, targetId: number, option = 0): void {
+  execute(slot: number, sourceId: number, powerName: string, x: number, y: number, targetId: number, option = 0, angle = 0): void {
     const o = this.game.get(sourceId);
     const p = this.game.templates.specialPower(powerName);
     if (!o || !p || o.owner !== slot || !this.available(o, powerName) || this.readyFrame(o, p) > this.game.frame) {
@@ -164,7 +183,8 @@ export class Powers {
       const edge = fromTarget ? this.edgePoint(x, y, far) : this.edgePoint(o.x, o.y, far);
       this.game.deploySpectre(o, d.gunship, edge.x, edge.y, x, y);
       (p.shared ? this.sharedReady : this.sourceReady).set(this.key(o, p), this.game.frame + p.reloadFrames);
-      this.game.events.push({ t: 'power', slot, power: powerName, x, y });
+      this.createView(o, p, x, y);
+      this.game.events.push({ t: 'power', slot, power: powerName, x, y, source: { x: o.x, y: o.y, z: o.z } });
       return;
     }
     if (o.template.cleanupArea?.power === powerName) {
@@ -190,6 +210,11 @@ export class Powers {
     const player = this.game.players[slot]!;
     let done = false;
     if (module.moduleClass === 'OCLSpecialPower') {
+      const reference = module.block.get('ReferenceObject');
+      if (reference) {
+        const template = this.game.templates.thing(reference);
+        if (!template || !this.game.canPlace(template, x, y, angle, o)) return;
+      }
       // UpgradeOCL lines are listed strongest first; use the first one whose science is owned.
       let ocl = module.block.get('OCL');
       for (const line of module.block.all('UpgradeOCL')) {
@@ -200,7 +225,7 @@ export class Powers {
         }
       }
       const where = (module.block.get('CreateLocation') ?? 'CREATE_AT_LOCATION').toUpperCase();
-      this.runOcl(ocl, slot, x, y, o, where, 0);
+      this.runOcl(ocl, slot, x, y, o, where, 0, 0, angle);
       // MissileLauncherBuildingUpdate::initiateIntentToDoSpecialPower: doors start closing.
       if (o.template.missileLauncher?.power === powerName) this.game.setSiloState(o, 'waiting');
       done = true;
@@ -226,7 +251,8 @@ export class Powers {
     }
     if (done) {
       (p.shared ? this.sharedReady : this.sourceReady).set(this.key(o, p), this.game.frame + p.reloadFrames);
-      this.game.events.push({ t: 'power', slot, power: powerName, x, y });
+      this.createView(o, p, x, y);
+      this.game.events.push({ t: 'power', slot, power: powerName, x, y, source: { x: o.x, y: o.y, z: o.z } });
     }
   }
 
@@ -257,7 +283,7 @@ export class Powers {
   }
 
   /** `lifetime` (engine frames, 0 = template's own) overrides the made objects' lifetime, as ObjectCreationList::create does. */
-  runOcl(name: string | undefined, owner: number, x: number, y: number, source: GameObject | undefined, where: string, depth: number, lifetime = 0): void {
+  runOcl(name: string | undefined, owner: number, x: number, y: number, source: GameObject | undefined, where: string, depth: number, lifetime = 0, angle = 0): void {
     const ocl = name ? this.game.templates.rules.get('ObjectCreationList', name) : undefined;
     if (!ocl || depth > 4) {
       return;
@@ -269,7 +295,7 @@ export class Powers {
       const block = new RuleBlock(node[2]);
       const kind = node[0].toLowerCase();
       if (kind === 'createobject') {
-        this.createObjects(block, owner, x, y, lifetime);
+        this.createObjects(block, owner, x, y, lifetime, angle);
       } else if (kind === 'deliverpayload') {
         this.startDelivery(block, owner, x, y, source, where);
       } else if (kind === 'fireweapon') {
@@ -337,7 +363,7 @@ export class Powers {
     return made;
   }
 
-  private createObjects(block: RuleBlock, owner: number, x: number, y: number, lifetime = 0): void {
+  private createObjects(block: RuleBlock, owner: number, x: number, y: number, lifetime = 0, angle = 0): void {
     const names = (block.get('ObjectNames') ?? '').trim().split(/\s+/).filter(Boolean);
     const count = block.num('Count', 1);
     const offset = parseCoord(block.get('Offset'));
@@ -359,7 +385,8 @@ export class Powers {
         py += dsin(a) * r;
       }
       const made = this.game.spawnFromPower(t, owner, px, py);
-      if (lifetime > 0) made.dieAt = this.game.frame + Math.max(1, Math.ceil(lifetime / 2));
+      made.angle = angle;
+      if (lifetime > 0) made.dieAt = this.game.frame + Math.max(1, Math.ceil(lifetime / ENGINE_FRAMES_PER_TICK));
     }
   }
 
@@ -449,7 +476,7 @@ export class Powers {
       for (let i = 0; i < shots; i++) {
         const r = (1 - convergence) * 60 * this.game.rng.next();
         const a = this.game.rng.next() * Math.PI * 2;
-        this.volleys.push({ frame: this.game.frame + i * 2, owner: d.owner, x: d.x + dcos(a) * r, y: d.y + dsin(a) * r, source: d.source, weapon: visibleWeapon });
+        this.volleys.push({ frame: this.game.frame + Math.round(i * SIM_HZ * 2 / 15), owner: d.owner, x: d.x + dcos(a) * r, y: d.y + dsin(a) * r, source: d.source, weapon: visibleWeapon });
       }
     } else if (d.transport) {
       // Self-delivering "transports" (artillery shells): fire their weapon at the target.
@@ -490,8 +517,21 @@ export class Powers {
 
   update(): void {
     const frame = this.game.frame;
-    if (frame % SIM_HZ === 0) {
-      this.registerSources();
+    this.registerSources();
+    // Object::pauseAllSpecialPowers preserves non-shared recharge during brown-outs/EMP/hacks.
+    const paused = new Set<string>();
+    for (const o of this.game.objects) {
+      if (o.dead || o.built < 1 || !this.game.isDisabled(o)) continue;
+      for (const m of o.template.powerModules) {
+        const p = this.game.templates.specialPower(m.power);
+        if (!p || p.shared) continue;
+        const key = this.key(o, p);
+        const ready = this.sourceReady.get(key);
+        if (ready !== undefined && ready > frame && !paused.has(key)) {
+          this.sourceReady.set(key, ready + 1);
+          paused.add(key);
+        }
+      }
     }
     if (this.deliveries.length) {
       const due = this.deliveries.filter((d) => d.frame <= frame);

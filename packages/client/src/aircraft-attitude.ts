@@ -183,6 +183,7 @@ export class GroundAttitude {
   pitch = 0;
   roll = 0;
   wheelAngle = 0;
+  readonly suspension = new WheelSuspension();
   private pitchRate = 0;
   private rollRate = 0;
   private accPitch = 0;
@@ -209,6 +210,7 @@ export class GroundAttitude {
     maxSpeed: number,
     turning: number,
     reversing: boolean,
+    geometry?: { major: number; minor: number; clearance: number },
   ): void {
     const p = groundParams(loco);
     const dirX = Math.cos(facing);
@@ -218,6 +220,10 @@ export class GroundAttitude {
     this.carry += dt;
     while (this.carry >= 1 / 30) {
       this.carry -= 1 / 30;
+      if (wheels && geometry && geometry.clearance > 3) {
+        this.suspension.update(this.totalPitch - groundPitch, this.totalRoll - groundRoll, geometry.major, geometry.minor, p.hasSuspension, loco.block.num('MaximumWheelExtension', 0), geometry.clearance);
+        continue;
+      }
       if (wheels && maxSpeed > 0 && speed > maxSpeed / 10) {
         const factor = speed / maxSpeed;
         if (Math.abs(this.pitchRate) < (factor * p.bounceKick) / 4 && Math.abs(this.rollRate) < (factor * p.bounceKick) / 8) {
@@ -241,6 +247,7 @@ export class GroundAttitude {
       }
       this.accPitch = Math.max(-p.accelPitchLimit, Math.min(p.decelPitchLimit, this.accPitch));
       this.accRoll = Math.max(-p.accelPitchLimit, Math.min(p.decelPitchLimit, this.accRoll));
+      if (wheels && geometry) this.suspension.update(this.totalPitch - groundPitch, this.totalRoll - groundRoll, geometry.major, geometry.minor, p.hasSuspension, loco.block.num('MaximumWheelExtension', 0), 0);
       if (p.hasSuspension || wheels) {
         let target = turning < 0 ? -p.wheelTurnAngle : turning > 0 ? p.wheelTurnAngle : 0;
         if (reversing) target = -target;
@@ -256,5 +263,39 @@ export class GroundAttitude {
 
   get totalRoll(): number {
     return this.roll + this.accRoll;
+  }
+}
+
+/** Drawable::calcPhysicsXformWheels, evaluated once per original 30 Hz frame. */
+export class WheelSuspension {
+  offsets = { frontLeft: 0, frontRight: 0, rearLeft: 0, rearRight: 0 };
+  lift = 0;
+
+  update(pitch: number, roll: number, length: number, width: number, enabled: boolean, extension: number, clearance: number): void {
+    const ph = length * Math.sin(pitch), rh = width * Math.sin(roll);
+    if (clearance > 3) {
+      if (enabled) {
+        const target = clearance > -extension ? extension : 0;
+        this.offsets.rearLeft += (target - this.offsets.rearLeft) / 2;
+        this.offsets.rearRight += (target - this.offsets.rearRight) / 2;
+      }
+      this.lift = (Math.abs(ph) + Math.abs(rh)) / 4;
+      return;
+    }
+    if (enabled) {
+      const front = ph < 0 ? 0.75 * ph : 0.25 * ph;
+      const rear = ph < 0 ? -0.25 * ph : -0.75 * ph;
+      const left = rh > 0 ? 0.25 * rh : 0.75 * rh;
+      const right = rh > 0 ? -0.75 * rh : -0.25 * rh;
+      const next = { frontLeft: front + left, frontRight: front + right, rearLeft: rear + left, rearRight: rear + right };
+      for (const key of Object.keys(next) as Array<keyof typeof next>) {
+        const value = next[key], previous = this.offsets[key];
+        // Original compression clamp is commented out; only extension is limited.
+        this.offsets[key] = Math.max(extension, value < previous ? (value + previous) / 2 : value);
+      }
+    }
+    const tilt = Math.abs(pitch);
+    const divisor = tilt > Math.PI / 8 ? (Math.PI / 2 + tilt - Math.PI / 8) / tilt : 4;
+    this.lift = (Math.abs(ph) + Math.abs(rh)) / divisor;
   }
 }

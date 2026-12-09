@@ -1,5 +1,5 @@
 /**
- * Bakes the "pristine" (base pose) positions of logic-relevant bones for the sim, which cannot
+ * Bakes the "pristine" (state animation pose) positions of logic-relevant bones for the sim, which cannot
  * load models itself: dock points (DockStart / DockAction / DockEnd / DockWaitingNN) and
  * airfield layout bones (Runway*, Parking*, ...), in object space; and projectile launch points
  * (Weapon::positionProjectileForLaunch) of the default condition state's WeaponLaunchBone /
@@ -12,6 +12,8 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { RuleBlock } from '../../../packages/sim/src/rules.ts';
+import { parseDrawModules, bestState } from '../../../packages/client/src/drawable/draw-module.ts';
 import { parseW3D } from '../../../packages/client/src/w3d/parse.ts';
 import { AnimChannel, type W3DAnimation, type W3DFile, type W3DHierarchy } from '../../../packages/client/src/w3d/types.ts';
 
@@ -85,17 +87,18 @@ function descendsFrom(h: W3DHierarchy, bone: string, ancestor: string): boolean 
 }
 
 /** Object-space position of every pivot (parent * T * R chain, like HTreeClass base pose). */
-function pivotPositions(h: W3DHierarchy, yaws?: Map<string, number>, dirs?: Map<string, V3>, anim?: W3DAnimation): Map<string, V3> {
+function pivotPositions(h: W3DHierarchy, yaws?: Map<string, number>, dirs?: Map<string, V3>, anim?: W3DAnimation, finalFrame = false): Map<string, V3> {
   const world: Array<{ p: V3; q: Q }> = [];
   const out = new Map<string, V3>();
-  // An animation's frame 0 (HAnim: base translation + base rotation * channel offset; rotation base * channel).
+  const frame = finalFrame && anim ? Math.max(0, anim.numFrames - 1) : 0;
+  // An animation's pristine frame (HAnim: base translation + base rotation * channel offset; rotation base * channel).
   const offset = new Map<number, V3>();
   const turn = new Map<number, Q>();
   for (const ch of anim?.channels ?? []) {
-    if (ch.type === AnimChannel.Q && ch.vectorLen === 4) turn.set(ch.pivot, [ch.data[0]!, ch.data[1]!, ch.data[2]!, ch.data[3]!]);
+    if (ch.type === AnimChannel.Q && ch.vectorLen === 4) turn.set(ch.pivot, [ch.data[frame * 4]!, ch.data[frame * 4 + 1]!, ch.data[frame * 4 + 2]!, ch.data[frame * 4 + 3]!]);
     else if (ch.type <= AnimChannel.Z) {
       const v = offset.get(ch.pivot) ?? [0, 0, 0];
-      v[ch.type] = ch.data[0]!;
+      v[ch.type] = ch.data[frame]!;
       offset.set(ch.pivot, v);
     }
   }
@@ -120,9 +123,8 @@ const field = (nodes: Node[] | undefined, key: string): string | undefined =>
 
 interface DefaultState {
   model: string;
-  /** The model (and its animation, sampled at frame 0) shown while firing (ATTACKING state). */
-  fireModel: string | undefined;
-  fireAnim: string | undefined;
+  anim: string | undefined;
+  finalFrame: boolean;
   /** slot (lowercase) → bone name (lowercase) */
   launch: Map<string, string>;
   turret: string | undefined;
@@ -150,15 +152,9 @@ function defaultState(object: Node[]): DefaultState | undefined {
       }
     }
     const turret = field(def?.[2], 'Turret') ?? field(n[2], 'Turret');
-    // Launch bones come from the firing pose: the plain ATTACKING state, when it names a
-    // WeaponLaunchBone (Scud Storm raises its missiles in UBScudStrm_A2).
-    const attacking = n[2].find(
-      (c): c is [string, string, Node[]] =>
-        c.length === 3 && /^ConditionState$/i.test(c[0]) && /^\s*ATTACKING\s*(;.*)?$/i.test(c[1]) && c[2].some((x) => x.length === 2 && /^WeaponLaunchBone$/i.test(x[0])),
-    );
-    const fireModel = field(attacking?.[2], 'Model')?.trim().split(/\s+/)[0];
-    const fireAnim = field(attacking?.[2], 'Animation')?.trim().split(/\s+/)[0];
-    return { model, fireModel: fireModel && !/^none$/i.test(fireModel) ? fireModel : undefined, fireAnim, launch, turret: turret?.trim().toLowerCase() };
+    const firstAnim = (nodes: Node[] | undefined) => nodes?.find((x) => x.length === 2 && /^(IdleAnimation|Animation)$/i.test(x[0]))?.[1].trim().split(/\s+/)[0];
+    const finalFrame = /PRISTINE_BONE_POS_IN_FINAL_FRAME/i.test(field(def?.[2], 'Flags') ?? '');
+    return { model, anim: firstAnim(def?.[2]), finalFrame, launch, turret: turret?.trim().toLowerCase() };
   }
   return undefined;
 }
@@ -169,17 +165,24 @@ function barrels(positions: Map<string, V3>, bone: string): string[] {
   return [...positions.keys()].filter((k) => k.startsWith(bone) && /^\d+$/.test(k.slice(bone.length))).sort();
 }
 
+function animationOf(name: string | undefined): W3DAnimation | undefined {
+  if (!name) return undefined;
+  const short = name.split('.').pop()!;
+  const file = w3d(short) ?? w3d(name.split('.')[0]!);
+  return file?.animations.find((a) => a.name.toLowerCase() === short.toLowerCase()) ?? file?.animations[0];
+}
+
 const out: Record<string, Record<string, V3>> = {};
 for (const [name, object] of Object.entries(rules.Object ?? {})) {
   const needsBones = object.some((n) => n.length === 3 && /^Behavior$/i.test(n[0]) && BONE_MODULES.test(n[1].split(/\s+/)[0] ?? ''));
-  const hasWeapons = object.some((n) => n.length === 3 && /^WeaponSet$/i.test(n[0]));
+  const hasWeapons = object.some((n) => n.length === 3 && (/^WeaponSet$/i.test(n[0]) || (n[0] === 'Behavior' && /^MissileLauncherBuildingUpdate\b/i.test(n[1]))));
   const state = needsBones || hasWeapons ? defaultState(object) : undefined;
   const h = state ? hierarchyOf(state.model) : undefined;
   if (!h || !state) continue;
   const round = (p: V3): V3 => p.map((v) => Math.round(v * 100) / 100) as V3;
   const yaws = new Map<string, number>();
   const dirs = new Map<string, V3>();
-  const positions = pivotPositions(h, yaws, dirs);
+  const positions = pivotPositions(h, yaws, dirs, animationOf(state.anim), state.finalFrame);
   const bones: Record<string, V3> = {};
   if (needsBones) {
     for (const [bone, p] of positions) {
@@ -187,29 +190,24 @@ for (const [name, object] of Object.entries(rules.Object ?? {})) {
       if (YAW_BONES.test(bone)) bones[`${bone}.yaw`] = round([yaws.get(bone) ?? 0, 0, 0]);
     }
   }
-  const turret = state.turret && positions.has(state.turret) ? state.turret : undefined;
-  const fireH = state.fireModel ? hierarchyOf(state.fireModel) : undefined;
-  const fireDirs = new Map<string, V3>();
-  const animFile = state.fireAnim ? w3d(state.fireAnim.split('.').pop()!) ?? w3d(state.fireAnim.split('.')[0]!) : null;
-  const anim = animFile?.animations.find((a) => a.name.toLowerCase() === state.fireAnim!.split('.').pop()!.toLowerCase()) ?? animFile?.animations[0];
-  const firePositions = fireH ? pivotPositions(fireH, undefined, fireDirs, anim) : undefined;
-  for (const [slot, bone] of state.launch) {
-    if (firePositions && barrels(firePositions, bone).length) {
-      barrels(firePositions, bone).forEach((b, i) => {
-        bones[`launch.${slot}.${i}`] = round(firePositions.get(b)!);
-        bones[`launch.${slot}.${i}.dir`] = round(fireDirs.get(b) ?? [1, 0, 0]);
-      });
-      continue;
-    }
-    barrels(positions, bone).forEach((b, i) => {
-      const onTurret = turret !== undefined && descendsFrom(h, b, turret);
-      const key = `${onTurret ? 'launchturret' : 'launch'}.${slot}.${i}`;
-      bones[key] = round(positions.get(b)!);
-      // The bone's forward (+X) axis: MissileAIUpdate launches along it (Scud Storm straight up).
-      bones[`${key}.dir`] = round(dirs.get(b) ?? [1, 0, 0]);
+  const module = parseDrawModules(new RuleBlock(object)).find((m) => bestState(m, new Set())?.model?.toLowerCase() === state.model.toLowerCase());
+  for (const [slot, letter] of [['PRIMARY', 'A'], ['SECONDARY', 'B'], ['TERTIARY', 'C']]) {
+    const firing = module && bestState(module, new Set(['ATTACKING', `USING_WEAPON_${letter}`, `FIRING_${letter}`, 'DOOR_1_WAITING_OPEN']));
+    const bone = (firing?.launchBone.get(slot!) ?? firing?.fireFxBone.get(slot!) ?? state.launch.get(slot!.toLowerCase()))?.toLowerCase();
+    if (!bone) continue;
+    const firingH = firing?.model ? hierarchyOf(firing.model) : undefined;
+    const usedH = firingH ?? h;
+    const fireDirs = new Map<string, V3>();
+    const firePositions = firing ? pivotPositions(usedH, undefined, fireDirs, animationOf(firing.animations[0]), firing.flags.has('PRISTINE_BONE_POS_IN_FINAL_FRAME')) : positions;
+    const turret = firing?.turret?.toLowerCase() ?? state.turret;
+    barrels(firePositions, bone).forEach((b, i) => {
+      const onTurret = !!turret && firePositions.has(turret) && descendsFrom(usedH, b, turret);
+      const key = `${onTurret ? 'launchturret' : 'launch'}.${slot!.toLowerCase()}.${i}`;
+      bones[key] = round(firePositions.get(b)!);
+      bones[`${key}.dir`] = round(fireDirs.get(b) ?? dirs.get(b) ?? [1, 0, 0]);
+      if (onTurret) bones.turretpivot = round(firePositions.get(turret!)!);
     });
   }
-  if (turret && Object.keys(bones).some((k) => k.startsWith('launchturret.'))) bones.turretpivot = round(positions.get(turret)!);
   if (Object.keys(bones).length) out[name] = bones;
 }
 writeFileSync(join(BUILD, 'bones.json'), JSON.stringify(out));
