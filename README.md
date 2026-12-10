@@ -174,6 +174,8 @@ cp tools/deploy/Caddyfile /etc/caddy/Caddyfile && systemctl reload caddy    # /c
 GW_ASSET_BASE=http://<host>/cdn npm start
 ```
 
+To update the CDN after pushing to the asset repository, run `ssh -A root@<host> /srv/generals-web/app/tools/deploy/update-cdn.sh` from a machine whose SSH agent holds a GitHub key with access to it. The server pulls the repo and rebuilds only what changed, and players get the new set on their next page load.
+
 `--static` writes the same content-hashed set as `publish:cdn`, but keeps each compressed file next to an uncompressed copy (`x.w3d` + `x.w3d.br`), so the web server can send brotli to browsers that accept it and plain files to the rest. Browsers only accept brotli over HTTPS. Put a domain name in the Caddyfile in place of `:80` and Caddy turns on HTTPS by itself.
 
 > [!NOTE]
