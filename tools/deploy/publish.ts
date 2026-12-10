@@ -22,9 +22,14 @@
  *   node tools/deploy/publish.ts --upload --bucket NAME --region REGION [--prefix P/]  (AWS S3)
  *   node tools/deploy/publish.ts --upload --bucket NAME --region R --endpoint URL [--path-style]  (other S3-compatible)
  *   node tools/deploy/publish.ts --plain --out DIR                                     (plain copy)
+ *   node tools/deploy/publish.ts --static --out DIR                                    (own web server)
  * --plain copies the same files to DIR/<logical path> instead: a folder any static host, or a game
  * server via GW_ASSETS, serves as-is (the private generals-cdn repo is made this way).
  * GW_MAPS (comma-separated map slugs) limits build/maps to those maps; run scan.ts with the same value.
+ *
+ * --static writes the hashed set for a web server you run yourself (Caddy, nginx): each brotli file is
+ * stored uncompressed as <hash>.<ext> with the compressed copy beside it as <hash>.<ext>.br, so the
+ * server can pick by Accept-Encoding (browsers only send `br` over HTTPS). See tools/deploy/Caddyfile.
  *
  * --hetzner LOCATION  shorthand for --endpoint https://LOCATION.your-objectstorage.com --region LOCATION
  *                     (fsn1, nbg1, hel1)
@@ -61,6 +66,7 @@ const PREFIX = (option('--prefix') ?? '').replace(/^\/+/, '');
 const MUSIC = !args.includes('--no-music');
 const LEGACY_TEXTURES = args.includes('--legacy-textures');
 const PLAIN = args.includes('--plain');
+const STATIC = args.includes('--static');
 
 const CONTENT_TYPES: Record<string, string> = {
   '.json': 'application/json',
@@ -217,7 +223,12 @@ for (const [logical, file] of [...sources].sort(([a], [b]) => a.localeCompare(b)
         }
       }
       bytes = body.length;
-      writeFileSync(target, body);
+      if (STATIC && encoding === 'br') {
+        writeFileSync(target, data);
+        writeFileSync(`${target}.br`, body);
+      } else {
+        writeFileSync(target, body);
+      }
       writeFileSync(metaPath, JSON.stringify({ encoding, bytes }));
     }
     entry = { key, bytes, rawBytes: data.length, contentType: CONTENT_TYPES[ext] ?? 'application/octet-stream', encoding };
@@ -233,7 +244,12 @@ for (const [logical, file] of [...sources].sort(([a], [b]) => a.localeCompare(b)
 
 const manifest = { version: 1, generated: new Date().toISOString(), files };
 const manifestBody = brotliCompressSync(JSON.stringify(manifest));
-writeFileSync(join(OUT, 'asset-manifest.json'), manifestBody);
+if (STATIC) {
+  writeFileSync(join(OUT, 'asset-manifest.json'), JSON.stringify(manifest));
+  writeFileSync(join(OUT, 'asset-manifest.json.br'), manifestBody);
+} else {
+  writeFileSync(join(OUT, 'asset-manifest.json'), manifestBody);
+}
 
 const mb = (n: number): string => `${(n / 1048576).toFixed(1)} MB`;
 console.log(`\n${sources.size} logical files → ${stored.size} unique objects in ${OUT} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
@@ -247,7 +263,10 @@ console.log(`  total: ${mb(rawTotal)} raw → ${mb(storedTotal)} stored/download
 // --- Upload ---------------------------------------------------------------------------------
 
 const objects = [...stored.values()];
-if (!UPLOAD) {
+if (STATIC) {
+  console.log(`\nStatic set ready in ${OUT}: serve it with tools/deploy/Caddyfile (or any server that sends`);
+  console.log('<file>.br with Content-Encoding: br when the browser accepts it), then point GW_ASSET_BASE at it.');
+} else if (!UPLOAD) {
   console.log(`\nDry run. Would upload to s3://<bucket>/${PREFIX}:`);
   for (const e of objects.slice(0, 5)) {
     console.log(`  PUT ${PREFIX}${e.key}  ${e.contentType}${e.encoding ? ' br' : ''}  Cache-Control: ${IMMUTABLE}`);

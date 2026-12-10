@@ -1,0 +1,29 @@
+# Caddy config for a Generals Web host: the game server plus a self-hosted asset CDN on one machine.
+#
+#   /cdn/*  → files from `node tools/deploy/publish.ts --static --out /srv/generals-web/cdn`
+#             (content-hashed, cached for a year; asset-manifest.json is revalidated on every load)
+#   else    → the Node game server (page, lobby, matches over WebSocket)
+#
+# Replace `:80` with a domain name (e.g. play.example.com) and Caddy fetches an HTTPS certificate
+# automatically. Install: copy to /etc/caddy/Caddyfile, then `systemctl reload caddy`.
+:80 {
+	encode zstd gzip
+
+	handle_path /cdn/* {
+		root * /srv/generals-web/cdn
+		header Access-Control-Allow-Origin *
+		@manifest path /asset-manifest.json
+		header @manifest Cache-Control no-cache
+		@hashed not path /asset-manifest.json
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		@ktx2 path *.ktx2
+		header @ktx2 Content-Type image/ktx2
+		file_server {
+			precompressed br
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
+}

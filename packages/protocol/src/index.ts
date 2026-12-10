@@ -82,6 +82,13 @@ export interface PlayerSetup {
 
 /** Most players a room (and the largest official maps) can hold. */
 export const MAX_PLAYERS = 8;
+
+/**
+ * The project's public asset host (tools/deploy/publish.ts --static behind tools/deploy/Caddyfile).
+ * Game servers and the Vite dev server load game data from here when they have no local asset
+ * folder and GW_ASSET_BASE is not set, so contributors can run the game without the data.
+ */
+export const DEFAULT_ASSET_BASE = 'http://77.216.239.188/cdn';
 /** Lobby faction choice: a playable faction, or picked at random when the game starts. */
 export type FactionChoice = Faction | 'Random';
 export const FACTION_CHOICES: readonly FactionChoice[] = ['Random', ...FACTIONS];

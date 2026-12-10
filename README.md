@@ -6,6 +6,8 @@
 > This is an unofficial community project. It is **not affiliated with, endorsed by, or supported by Electronic Arts Inc.**
 > This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host. See [Game data](#1-get-the-game-data).
 
+**Play:** open **http://77.216.239.188** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
+
 ---
 
 ## Our goal: the original game, in the browser
@@ -41,7 +43,7 @@ See the [issue tracker](../../issues) for the up-to-date list. *(Maintainers: ke
 
 - **Node.js 24+** (the repo runs TypeScript directly through Node's built-in type stripping)
 - A browser with **WebGL2**
-- **Game data**: from the project's asset host, or built yourself from a Generals + Zero Hour install (see below)
+- **Game data**: loaded from the project's asset host automatically, or built yourself from a Generals + Zero Hour install (see below)
 
 ## Getting started
 
@@ -51,7 +53,7 @@ Game data never goes into this repository. Use whichever of these suits you:
 
 | Option | How |
 |---|---|
-| **Project asset host (easiest)** | No download. Start the server pointing at it: `GW_ASSET_BASE=<asset host URL> npm start`. Ask a maintainer for the URL. |
+| **Project asset host (default)** | Nothing to do. When there is no local asset folder, the server and the Vite dev client load the data from the project's asset host (`DEFAULT_ASSET_BASE` in `packages/protocol`). |
 | **Asset repository** | Clone the asset set into `./assets` (git-ignored). The server and the tests find it there: `GW_ASSETS=./assets npm start`. Ask a maintainer for access. |
 | **Build it yourself** | Extract and convert the archives from a Generals + Zero Hour install, as described below. You need this to work on the asset pipeline or on maps not yet in the asset set. |
 
@@ -85,7 +87,7 @@ npm run dev:server      # game server + relay on http://localhost:8080
 npm run dev:client      # Vite dev client (hot reload), proxies /ws to the server
 ```
 
-Prefix `dev:server` with your choice from step 1, e.g. `GW_ASSETS=./assets npm run dev:server` or `GW_ASSET_BASE=<asset host URL> npm run dev:server`. Open the client, create a room, and open a second browser tab to join it.
+With no local data this uses the project's asset host. For local data, prefix it, e.g. `GW_ASSETS=./assets npm run dev:server`. Open the client, create a room, and open a second browser tab to join it.
 
 Useful commands:
 
@@ -127,7 +129,8 @@ Game data can come from your own disk, another machine, or a CDN. You switch wit
 
 | Where the assets are | How to run |
 |---|---|
-| **This machine** (default) | `npm start` serves `GW_ASSETS` (default `~/Documents/generals-assets`) itself. |
+| **Project asset host** (default without local data) | `npm start`. Used when `GW_ASSETS` (default `~/Documents/generals-assets`) does not exist and `GW_ASSET_BASE` is not set. |
+| **This machine** | `npm start` serves `GW_ASSETS` itself when that folder exists. `GW_ASSET_BASE=` (empty) forces local. |
 | **Another machine or game server** | `GW_ASSET_BASE=http://192.168.1.20:8080 npm start`. Any game server can act as the asset host for others. |
 | **Any static host** (S3, nginx, R2, …) holding a copy of the `generals-assets` folder | `GW_ASSET_BASE=https://assets.example.com npm start` |
 | **CDN bundle** from `npm run publish:cdn` (content-hashed, brotli, immutable caching) | `GW_ASSET_BASE=https://dxxxx.cloudfront.net npm start` |
@@ -160,6 +163,18 @@ GW_ASSETS=/path/to/generals-cdn GW_MAPS=tournament-desert \
 | `--no-music` | Leave out the music tracks. |
 
 When it finishes, it prints the `GW_ASSET_BASE` to give the game server.
+
+### Self-hosting the asset CDN on a game server
+
+The project's own host runs the game server and the asset CDN on one machine, with Caddy in front:
+
+```bash
+GW_ASSETS=/srv/generals-web/assets node tools/deploy/publish.ts --static --out /srv/generals-web/cdn
+cp tools/deploy/Caddyfile /etc/caddy/Caddyfile && systemctl reload caddy    # /cdn/* → files, rest → game server
+GW_ASSET_BASE=http://<host>/cdn npm start
+```
+
+`--static` writes the same content-hashed set as `publish:cdn`, but keeps each compressed file next to an uncompressed copy (`x.w3d` + `x.w3d.br`), so the web server can send brotli to browsers that accept it and plain files to the rest. Browsers only accept brotli over HTTPS. Put a domain name in the Caddyfile in place of `:80` and Caddy turns on HTTPS by itself.
 
 > [!NOTE]
 > On Hetzner, make the bucket **public** so browsers can read the files. Public Hetzner buckets still deny listing, so the contents can't be browsed.

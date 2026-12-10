@@ -9,7 +9,8 @@
  * Usage: node packages/server/src/server.ts [--port 8080] [--asset-base https://assets.example.com]
  * Env: GW_ASSETS (default ~/Documents/generals-assets), GW_MAP (default map for new rooms),
  *      GW_MAPS (comma-separated map slugs offered in the lobby; default every converted map),
- *      GW_ASSET_BASE (where clients load /vfs + /build from; default '' = GW_ASSETS through this server).
+ *      GW_ASSET_BASE (where clients load /vfs + /build from; '' = GW_ASSETS through this server.
+ *        Default: '' when the GW_ASSETS folder exists, else the project's asset host DEFAULT_ASSET_BASE).
  *        Either a bundle published by tools/deploy/publish.ts (has asset-manifest.json) or a plain
  *        mirror of the generals-assets folder: any static host, or another game server.
  *      GW_CORS (Access-Control-Allow-Origin for /vfs + /build, so other game servers can use this one
@@ -29,7 +30,7 @@ import { fork, type ChildProcess } from 'node:child_process';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer } from 'ws';
-import { MAX_PLAYERS, TURN_MS, type ClientMessage, type MapInfo, type RoomSummary, type ServerMessage } from '@gw/protocol/index.ts';
+import { DEFAULT_ASSET_BASE, MAX_PLAYERS, TURN_MS, type ClientMessage, type MapInfo, type RoomSummary, type ServerMessage } from '@gw/protocol/index.ts';
 import { Room, acceptClient, isOpen, pingClients, send, type Client, type RoomHost } from './room.ts';
 import type { FromWorker, ToWorker } from './game-worker.ts';
 
@@ -38,8 +39,15 @@ const ASSETS = process.env.GW_ASSETS ?? join(homedir(), 'Documents/generals-asse
 const DEFAULT_MAP = process.env.GW_MAP ?? 'tournament-desert';
 const MAP_FILTER = process.env.GW_MAPS?.split(',').map((m) => m.trim()).filter(Boolean);
 const CLIENT_DIST = join(import.meta.dirname, '../../client/dist');
-/** Asset base URL clients load /vfs and /build from (published bundle or plain mirror); '' = serve GW_ASSETS locally. */
-const ASSET_BASE = ((process.argv.includes('--asset-base') ? process.argv[process.argv.indexOf('--asset-base') + 1] : undefined) ?? process.env.GW_ASSET_BASE ?? '').replace(/\/+$/, '');
+/**
+ * Asset base URL clients load /vfs and /build from (published bundle or plain mirror); '' = serve GW_ASSETS
+ * locally. Without either setting and without a local asset folder, the project's asset host.
+ */
+const ASSET_BASE = (
+  (process.argv.includes('--asset-base') ? process.argv[process.argv.indexOf('--asset-base') + 1] : undefined) ??
+  process.env.GW_ASSET_BASE ??
+  (existsSync(ASSETS) ? '' : DEFAULT_ASSET_BASE)
+).replace(/\/+$/, '');
 const CORS = process.env.GW_CORS ?? '*';
 /** Dev-only: run the turn clock faster (e.g. GW_SPEED=4) to test long matches quickly. */
 const SPEED = Math.max(0.25, Number(process.env.GW_SPEED) || 1);
