@@ -6,7 +6,7 @@
 > This is an unofficial community project. It is **not affiliated with, endorsed by, or supported by Electronic Arts Inc.**
 > This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host. See [Game data](#1-get-the-game-data).
 
-**Play:** open **http://77.216.239.188** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
+**Play:** open **https://77-216-239-188.sslip.io** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
 
 ---
 
@@ -176,7 +176,9 @@ GW_ASSET_BASE=http://<host>/cdn npm start
 
 To update the CDN after pushing to the asset repository, run `ssh -A root@<host> /srv/generals-web/app/tools/deploy/update-cdn.sh` from a machine whose SSH agent holds a GitHub key with access to it. The server pulls the repo and rebuilds only what changed, and players get the new set on their next page load.
 
-`--static` writes the same content-hashed set as `publish:cdn`, but keeps each compressed file next to an uncompressed copy (`x.w3d` + `x.w3d.br`), so the web server can send brotli to browsers that accept it and plain files to the rest. Browsers only accept brotli over HTTPS. Put a domain name in the Caddyfile in place of `:80` and Caddy turns on HTTPS by itself.
+`--static` writes the same content-hashed set as `publish:cdn`, but keeps each compressed file next to an uncompressed copy (`x.w3d` + `x.w3d.br`), so the web server can send brotli to browsers that accept it and plain files to the rest. Browsers only accept brotli over HTTPS. Set `GW_SITE` for the caddy service to a domain name (or `<ip-with-dashes>.sslip.io` without one) and Caddy turns on HTTPS by itself.
+
+To deploy the code, run `tools/deploy/deploy.sh [root@host] [git-ref]` from a checkout. It uploads the ref (default `origin/main`), installs and builds it next to the running copy, then swaps it in, reloads Caddy and restarts the game server. Running matches end when the server restarts, so deploy between games. The previous copy stays in `app.old` for a rollback.
 
 > [!NOTE]
 > On Hetzner, make the bucket **public** so browsers can read the files. Public Hetzner buckets still deny listing, so the contents can't be browsed.

@@ -4,9 +4,13 @@
 #             (content-hashed, cached for a year; asset-manifest.json is revalidated on every load)
 #   else    → the Node game server (page, lobby, matches over WebSocket)
 #
-# Replace `:80` with a domain name (e.g. play.example.com) and Caddy fetches an HTTPS certificate
-# automatically. Install: copy to /etc/caddy/Caddyfile, then `systemctl reload caddy`.
-:80 {
+# The site address comes from GW_SITE (set it for the caddy service, e.g. in a systemd drop-in):
+# a domain name (play.example.com, or <ip-with-dashes>.sslip.io without one) gets HTTPS automatically;
+# unset, it serves plain HTTP on :80. Extra site blocks go in /etc/caddy/conf.d/*.caddy.
+# Install: copy to /etc/caddy/Caddyfile, then `systemctl reload caddy` (tools/deploy/deploy.sh does both).
+import /etc/caddy/conf.d/*.caddy
+
+{$GW_SITE::80} {
 	encode zstd gzip
 
 	handle_path /cdn/* {
