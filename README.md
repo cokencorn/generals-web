@@ -6,7 +6,7 @@
 > This is an unofficial community project. It is **not affiliated with, endorsed by, or supported by Electronic Arts Inc.**
 > This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host. See [Game data](#1-get-the-game-data).
 
-**Play:** open **https://77-216-239-188.sslip.io** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
+**Play:** open **https://generals.mooo.com** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
 
 ---
 

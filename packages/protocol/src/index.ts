@@ -88,7 +88,7 @@ export const MAX_PLAYERS = 8;
  * Game servers and the Vite dev server load game data from here when they have no local asset
  * folder and GW_ASSET_BASE is not set, so contributors can run the game without the data.
  */
-export const DEFAULT_ASSET_BASE = 'https://77-216-239-188.sslip.io/cdn';
+export const DEFAULT_ASSET_BASE = 'https://generals.mooo.com/cdn';
 /** Lobby faction choice: a playable faction, or picked at random when the game starts. */
 export type FactionChoice = Faction | 'Random';
 export const FACTION_CHOICES: readonly FactionChoice[] = ['Random', ...FACTIONS];
