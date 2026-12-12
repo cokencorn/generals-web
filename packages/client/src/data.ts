@@ -3,7 +3,8 @@
  *
  * Where the data comes from is set by an asset base: the page's `/config.json` (served from
  * GW_ASSET_BASE by the Node server and the Vite dev server) or, in Vite dev only, the `?assetBase=`
- * URL parameter. Three modes:
+ * URL parameter. A player can replace the server's choice with their own CDN from the lobby (stored in
+ * this browser only, see setAssetOverride). Three modes:
  *   - no asset base:          same-origin `/vfs/...` and `/build/...`
  *   - published CDN bundle:   `<assetBase>/asset-manifest.json` exists (tools/deploy/publish.ts) and maps
  *                             logical paths to content-hashed files; a manifest miss stays same-origin
@@ -21,6 +22,51 @@ interface AssetConfig {
   files: Record<string, string> | null;
 }
 
+/** What the lobby shows about where game data comes from. */
+export interface AssetSourceInfo {
+  /** Asset base in use, '' for this server. */
+  assetBase: string;
+  /** The game server's own choice (from /config.json), '' for itself. */
+  serverDefault: string;
+  /** True when the player chose this source in the lobby. */
+  custom: boolean;
+  /** bundle: hashed CDN set; mirror: plain copy; local: this server; unreachable: no answer or no CORS. */
+  status: 'bundle' | 'mirror' | 'local' | 'unreachable';
+}
+
+const OVERRIDE_KEY = 'gw.assetBase';
+
+function storedOverride(): string {
+  try {
+    return localStorage.getItem(OVERRIDE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Uses another asset host (a CDN, or another game server) in this browser, or the server's choice
+ * again with null, then reloads the page so every asset comes from the new source.
+ */
+export function setAssetOverride(url: string | null): void {
+  try {
+    if (url) localStorage.setItem(OVERRIDE_KEY, url.trim().replace(/\/+$/, ''));
+    else localStorage.removeItem(OVERRIDE_KEY);
+  } catch {
+    // Storage blocked: nothing to change.
+  }
+  location.reload();
+}
+
+let sourceInfo: AssetSourceInfo | null = null;
+
+/** Where game data comes from, for the lobby. */
+export async function assetSourceInfo(): Promise<AssetSourceInfo> {
+  config ??= loadConfig();
+  await config;
+  return sourceInfo!;
+}
+
 interface AssetManifestJson {
   version: number;
   files: Record<string, string>;
@@ -32,25 +78,27 @@ let resolvedConfig: AssetConfig | null = null;
 /** Reads the asset base (URL parameter, then /config.json) and its manifest. Never rejects. */
 async function loadConfig(): Promise<AssetConfig> {
   // The URL override is dev-only so a crafted link cannot point a production page at foreign data.
-  let assetBase = (import.meta.env.DEV && new URLSearchParams(location.search).get('assetBase')) || '';
-  if (!assetBase) {
-    try {
-      const res = await fetch('/config.json', { cache: 'no-cache' });
-      if (res.ok && res.headers.get('content-type')?.includes('json')) {
-        assetBase = String(((await res.json()) as { assetBase?: unknown }).assetBase ?? '');
-      }
-    } catch {
-      // No config endpoint (Vite dev): same-origin assets.
+  let serverDefault = '';
+  try {
+    const res = await fetch('/config.json', { cache: 'no-cache' });
+    if (res.ok && res.headers.get('content-type')?.includes('json')) {
+      serverDefault = String(((await res.json()) as { assetBase?: unknown }).assetBase ?? '').replace(/\/+$/, '');
     }
+  } catch {
+    // No config endpoint: same-origin assets.
   }
-  assetBase = assetBase.replace(/\/+$/, '');
+  const override = (import.meta.env.DEV && new URLSearchParams(location.search).get('assetBase')) || storedOverride();
+  const assetBase = (override || serverDefault).replace(/\/+$/, '');
   let files: Record<string, string> | null = null;
+  let status: AssetSourceInfo['status'] = assetBase ? 'unreachable' : 'local';
   if (assetBase) {
     try {
       const res = await fetch(`${assetBase}/asset-manifest.json`, { cache: 'no-cache' });
       if (res.ok) {
         files = ((await res.json()) as AssetManifestJson).files;
+        status = 'bundle';
       } else {
+        status = 'mirror';
         console.info(`[data] no asset manifest at ${assetBase} (HTTP ${res.status}): using it as a plain mirror`);
       }
     } catch (err) {
@@ -58,6 +106,7 @@ async function loadConfig(): Promise<AssetConfig> {
       console.warn(`[data] asset base ${assetBase} unreachable (${String(err)}); check the URL and that it sends CORS headers`);
     }
   }
+  sourceInfo = { assetBase, serverDefault, custom: !!override && override.replace(/\/+$/, '') !== serverDefault, status };
   resolvedConfig = { assetBase, files };
   return resolvedConfig;
 }

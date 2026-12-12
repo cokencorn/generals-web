@@ -13,7 +13,7 @@ import {
 import { decodeMap, type MapJson } from '@gw/sim/map.ts';
 import { Connection, type NetMessage } from './net.ts';
 import { runGame, type EarlyMessages } from './game-client.ts';
-import { fetchJson } from './data.ts';
+import { assetSourceInfo, fetchJson, setAssetOverride, type AssetSourceInfo } from './data.ts';
 import { renderMapPreview } from './minimap.ts';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
@@ -146,6 +146,75 @@ function render(net: Connection): void {
   else renderBrowser(net);
 }
 
+let assetInfo: AssetSourceInfo | undefined;
+let assetInfoRequested = false;
+let editingAssets = false;
+
+/** Lobby row naming where the game data comes from, with a way to use another CDN in this browser. */
+function assetSourceHtml(draft: string | undefined): string {
+  const host = (url: string): string => (url ? url.replace(/^https?:\/\//, '') : `${location.host} (this server)`);
+  if (!assetInfo) return '<div class="asset-source"><span class="asset-label">Game Data</span><span class="asset-host">Checking…</span></div>';
+  const { assetBase, serverDefault, custom, status } = assetInfo;
+  const state =
+    status === 'unreachable'
+      ? '<span class="asset-status bad">Unreachable</span>'
+      : `<span class="asset-status ok">${status === 'mirror' ? 'Online (plain mirror)' : 'Online'}</span>`;
+  if (editingAssets) {
+    return `<div class="asset-source editing">
+      <span class="asset-label">Game Data</span>
+      <input class="lobby-name asset-input" placeholder="https://cdn.example.com" value="${escapeHtml(draft ?? assetBase)}" />
+      <button class="asset-use">Use</button>
+      <button class="asset-default secondary" title="${escapeHtml(host(serverDefault))}">Default</button>
+      <button class="asset-cancel secondary">Cancel</button>
+    </div>`;
+  }
+  return `<div class="asset-source">
+    <span class="asset-label">Game Data</span>
+    <a class="asset-host" href="${escapeHtml(assetBase ? `${assetBase}/` : '/')}" target="_blank" rel="noopener">${escapeHtml(host(assetBase))}</a>
+    ${custom ? '<span class="asset-tag">Custom</span>' : '<span class="asset-tag">Default</span>'}
+    ${state}
+    <button class="asset-change secondary">Change</button>
+  </div>`;
+}
+
+function wireAssetSource(net: Connection): void {
+  if (!assetInfoRequested) {
+    assetInfoRequested = true;
+    void assetSourceInfo().then((info) => {
+      assetInfo = info;
+      if (!room) render(net);
+    });
+  }
+  lobby.querySelector('.asset-change')?.addEventListener('click', () => {
+    editingAssets = true;
+    render(net);
+    lobby.querySelector<HTMLInputElement>('.asset-input')?.select();
+  });
+  lobby.querySelector('.asset-cancel')?.addEventListener('click', () => {
+    editingAssets = false;
+    render(net);
+  });
+  lobby.querySelector('.asset-default')?.addEventListener('click', () => setAssetOverride(null));
+  const input = lobby.querySelector<HTMLInputElement>('.asset-input');
+  const use = (): void => {
+    const url = input?.value.trim() ?? '';
+    if (!url) return setAssetOverride(null);
+    if (!/^https?:\/\/[^\s/]+/.test(url)) {
+      showError('Enter the CDN address, starting with https://');
+      return;
+    }
+    setAssetOverride(url);
+  };
+  lobby.querySelector('.asset-use')?.addEventListener('click', use);
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') use();
+    if (e.key === 'Escape') {
+      editingAssets = false;
+      render(net);
+    }
+  });
+}
+
 /** Game browser: open games, commander name, create a game. */
 function renderBrowser(net: Connection): void {
   // Room-list updates can arrive while the user is typing. Preserve drafts and caret.
@@ -158,6 +227,7 @@ function renderBrowser(net: Connection): void {
   const selection = focusedInput ? [focusedInput.selectionStart, focusedInput.selectionEnd] as const : undefined;
   const commanderDraft = commander?.value ?? storedName();
   const gameDraft = gameName?.value ?? `${commanderDraft || 'Commander'}'s Game`;
+  const assetDraft = lobby.querySelector<HTMLInputElement>('.asset-input')?.value;
   const open = rooms.filter((r) => !r.started);
   const running = rooms.filter((r) => r.started);
   lobby.innerHTML = `
@@ -195,7 +265,9 @@ function renderBrowser(net: Connection): void {
           : '<button class="create">Create Game</button>'
       }
       <div class="lobby-error">${escapeHtml(errorText)}</div>
+      ${assetSourceHtml(assetDraft)}
     </div>`;
+  wireAssetSource(net);
   lobby.querySelector<HTMLInputElement>('.lobby-name')!.addEventListener('input', (e) => storeName((e.target as HTMLInputElement).value));
   lobby.querySelector<HTMLInputElement>('.lobby-name')!.addEventListener('change', (e) => {
     const name = (e.target as HTMLInputElement).value.trim();

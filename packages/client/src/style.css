@@ -110,6 +110,17 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font: 
 .slot .lobby-select { width: 100%; }
 .lobby-select { background: #0b0a07; border: 1px solid var(--edge); color: var(--text); padding: 5px 6px; font-size: 13px; border-radius: 3px; text-transform: none; letter-spacing: 0; min-width: 0; }
 .lobby-error { color: #ff7a5c; min-height: 16px; font-size: 12px; }
+.asset-source { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--edge); padding-top: 10px; font-size: 12px; color: var(--muted); }
+.asset-label { text-transform: uppercase; letter-spacing: 1px; }
+.asset-host { color: var(--text); text-decoration: none; word-break: break-all; }
+.asset-host:hover { color: var(--gold); text-decoration: underline; }
+.asset-tag { border: 1px solid var(--edge); border-radius: 3px; padding: 1px 6px; font-size: 11px; }
+.asset-status.ok { color: #7fd46a; }
+.asset-status.bad { color: #ff7a5c; }
+.asset-status::before { content: '● '; }
+.asset-source button { margin-left: auto; padding: 4px 12px; font-size: 12px; }
+.asset-source.editing button { margin-left: 0; }
+.asset-input { flex: 1; min-width: 180px; }
 .row-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .game-list { display: flex; flex-direction: column; gap: 4px; max-height: 300px; overflow-y: auto; }
 .game-row { display: grid; grid-template-columns: 1fr 1fr 48px 110px; align-items: center; gap: 10px; padding: 6px 10px; background: #0f0e0a; border: 1px solid #2c2819; border-radius: 3px; }
