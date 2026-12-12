@@ -4,9 +4,14 @@
 
 > [!IMPORTANT]
 > This is an unofficial community project. It is **not affiliated with, endorsed by, or supported by Electronic Arts Inc.**
-> This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host. See [Game data](#1-get-the-game-data).
+> This repository holds code only. The game data (models, textures, maps, audio) is served separately from the project's asset host, **https://generals.mooo.com/cdn**. See [Game data](#1-get-the-game-data).
 
-**Play:** open **https://generals.mooo.com** in a browser with WebGL2. There is nothing to install. The steps below are only for contributors working on the code.
+| | |
+|---|---|
+| **Play** | **https://generals.mooo.com** (any browser with WebGL2, nothing to install) |
+| **Default asset CDN** | **https://generals.mooo.com/cdn** (used automatically by every checkout without local game data) |
+
+The steps below are only for contributors working on the code.
 
 ---
 
@@ -53,7 +58,7 @@ Game data never goes into this repository. Use whichever of these suits you:
 
 | Option | How |
 |---|---|
-| **Project asset host (default)** | Nothing to do. When there is no local asset folder, the server and the Vite dev client load the data from the project's asset host (`DEFAULT_ASSET_BASE` in `packages/protocol`). |
+| **Project asset host (default)** | Nothing to do. When there is no local asset folder, the server and the Vite dev client load the data from the project's asset host, `https://generals.mooo.com/cdn` (`DEFAULT_ASSET_BASE` in `packages/protocol/src/index.ts`). |
 | **Asset repository** | Clone the asset set into `./assets` (git-ignored). The server and the tests find it there: `GW_ASSETS=./assets npm start`. Ask a maintainer for access. |
 | **Build it yourself** | Extract and convert the archives from a Generals + Zero Hour install, as described below. You need this to work on the asset pipeline or on maps not yet in the asset set. |
 
@@ -129,7 +134,7 @@ Game data can come from your own disk, another machine, or a CDN. You switch wit
 
 | Where the assets are | How to run |
 |---|---|
-| **Project asset host** (default without local data) | `npm start`. Used when `GW_ASSETS` (default `~/Documents/generals-assets`) does not exist and `GW_ASSET_BASE` is not set. |
+| **Project asset host** `https://generals.mooo.com/cdn` (default without local data) | `npm start`. Used when `GW_ASSETS` (default `~/Documents/generals-assets`) does not exist and `GW_ASSET_BASE` is not set. |
 | **This machine** | `npm start` serves `GW_ASSETS` itself when that folder exists. `GW_ASSET_BASE=` (empty) forces local. |
 | **Another machine or game server** | `GW_ASSET_BASE=http://192.168.1.20:8080 npm start`. Any game server can act as the asset host for others. |
 | **Any static host** (S3, nginx, R2, …) holding a copy of the `generals-assets` folder | `GW_ASSET_BASE=https://assets.example.com npm start` |
