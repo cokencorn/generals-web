@@ -13,6 +13,23 @@ import /etc/caddy/conf.d/*.caddy
 {$GW_SITE::80} {
 	encode zstd gzip
 
+	# The CDN root explains itself instead of a bare 404 (files are never listed).
+	@cdnRoot path /cdn /cdn/
+	handle @cdnRoot {
+		header Content-Type "text/plain; charset=utf-8"
+		respond 200 {
+			body "Generals Web asset CDN
+
+This address serves the game's data to the browser client. Files are content-hashed and
+listed only in asset-manifest.json; there is nothing to browse here.
+
+Play:      https://{host}/
+Manifest:  https://{host}/cdn/asset-manifest.json
+Source:    https://github.com/cokencorn/generals-web
+"
+		}
+	}
+
 	handle_path /cdn/* {
 		root * /srv/generals-web/cdn
 		header Access-Control-Allow-Origin *
